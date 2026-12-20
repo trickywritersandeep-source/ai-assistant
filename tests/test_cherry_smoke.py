@@ -524,3 +524,24 @@ def test_universal_screen_click_file_manager_and_navigation(tmp_path: Path) -> N
 
     res_bad_key = dispatcher.execute("press_key_action", {"key": "delete"})
     assert res_bad_key["status"] == "error"
+
+
+def test_hud_adaptive_glass_theme() -> None:
+    import hud
+
+    # Dark screen backdrop -> dark-neutral frosted glass (not white) with light text
+    dark = hud.compute_adaptive_glass_theme(28, 28, 28)
+    assert dark["is_light"] is False
+    assert dark["text_primary"] == "#F5F5F5"
+    assert int(dark["bg_glass"][1:3], 16) < 90
+
+    # Bright white screen backdrop -> light-neutral frosted glass with dark ink text
+    light = hud.compute_adaptive_glass_theme(245, 245, 245)
+    assert light["is_light"] is True
+    assert light["text_primary"] == "#111111"
+    assert int(light["bg_glass"][1:3], 16) > 210
+
+    # Hysteresis keeps current polarity steady around mid-gray boundary
+    assert hud.compute_adaptive_glass_theme(140, 140, 140, prev_is_light=True)["is_light"] is True
+    assert hud.compute_adaptive_glass_theme(140, 140, 140, prev_is_light=False)["is_light"] is False
+

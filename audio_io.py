@@ -146,7 +146,7 @@ class AudioIO:
         mic_device: str = "",
         speaker_device: str = "",
         echo_guard: bool = True,
-        echo_duck_factor: float = 0.12,
+        echo_duck_factor: float = 0.42,
         chunk_ms: int = 40,
         on_mic_chunk: Callable[[bytes], None] | None = None,
         on_rms_level: Callable[[float], None] | None = None,
@@ -167,11 +167,11 @@ class AudioIO:
         self._running = False
         self._lock = threading.RLock()
         self._last_playback_ts: float = 0.0
-        self._echo_tail_sec: float = 0.25
+        self._echo_tail_sec: float = 0.10
 
         self._play_buffer: collections.deque[bytes] = collections.deque()
         self._play_remainder = b""
-        self._mic_queue: queue.Queue[bytes] = queue.Queue(maxsize=120)
+        self._mic_queue: queue.Queue[bytes] = queue.Queue(maxsize=60)
 
         self._in_stream = None
         self._out_stream = None
@@ -290,8 +290,8 @@ class AudioIO:
         # Normalize against practical speech RMS (~4500 out of 32768) for HUD meter
         rms_norm = max(0.0, min(1.0, rms_raw / 4500.0))
 
-        # Hard-gate ultra-low residual signal during Echo Guard
-        if self.echo_guard_enabled and self.is_speaking and rms_raw < 320.0:
+        # Hard-gate ultra-low residual signal during Echo Guard without silencing normal speech
+        if self.echo_guard_enabled and self.is_speaking and rms_raw < 75.0:
             return (b"", rms_norm)
 
         clipped = np.clip(mono, -32768, 32767).astype(np.int16)
@@ -312,7 +312,11 @@ class AudioIO:
             try:
                 self._mic_queue.put_nowait(pcm_bytes)
             except queue.Full:
-                pass
+                try:
+                    self._mic_queue.get_nowait()
+                    self._mic_queue.put_nowait(pcm_bytes)
+                except (queue.Empty, queue.Full):
+                    pass
 
     def _output_callback(self, outdata: np.ndarray, frames: int, _time_info, status) -> None:
         if status:

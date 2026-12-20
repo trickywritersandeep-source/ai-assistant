@@ -129,7 +129,7 @@ class CherryConfig:
     mic_device: str = ""
     speaker_device: str = ""
     echo_guard: bool = True
-    echo_duck_factor: float = 0.12
+    echo_duck_factor: float = 0.42
 
     # Screen Vision
     screen_vision: bool = True
@@ -188,7 +188,7 @@ class CherryConfig:
             mic_device=os.getenv("CHERRY_MIC_DEVICE", "").strip(),
             speaker_device=os.getenv("CHERRY_SPEAKER_DEVICE", "").strip(),
             echo_guard=_env_bool("CHERRY_ECHO_GUARD", True),
-            echo_duck_factor=max(0.0, min(1.0, _env_float("CHERRY_ECHO_DUCK_FACTOR", 0.12))),
+            echo_duck_factor=max(0.0, min(1.0, _env_float("CHERRY_ECHO_DUCK_FACTOR", 0.42))),
             screen_vision=_env_bool("CHERRY_SCREEN_VISION", True),
             vision_interval_sec=max(0.3, _env_float("CHERRY_VISION_INTERVAL_SEC", 1.5)),
             vision_diff_threshold=max(0.005, min(1.0, _env_float("CHERRY_VISION_DIFF_THRESHOLD", 0.04))),

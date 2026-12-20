@@ -523,7 +523,9 @@ def test_universal_screen_click_file_manager_and_navigation(tmp_path: Path) -> N
     mock_combo.assert_called_once_with(tools.VK_MENU, tools.VK_UP)
 
     res_bad_key = dispatcher.execute("press_key_action", {"key": "delete"})
-    assert res_bad_key["status"] == "error"
+    assert res_bad_key["status"] == "confirm_required"
+    res_bad_key_confirmed = dispatcher.execute("press_key_action", {"key": "delete"}, confirmed=True)
+    assert res_bad_key_confirmed["status"] == "error"
 
 
 def test_hud_adaptive_glass_theme() -> None:
@@ -544,4 +546,254 @@ def test_hud_adaptive_glass_theme() -> None:
     # Hysteresis keeps current polarity steady around mid-gray boundary
     assert hud.compute_adaptive_glass_theme(140, 140, 140, prev_is_light=True)["is_light"] is True
     assert hud.compute_adaptive_glass_theme(140, 140, 140, prev_is_light=False)["is_light"] is False
+
+
+def test_write_and_send_messages(tmp_path: Path) -> None:
+    store = storage.CherryStorage(tmp_path)
+    idx = app_indexer.AppIndexer(store)
+    gate = safety.ConfirmationGate()
+    dispatcher = tools.ToolDispatcher(store, idx, gate)
+
+    declared_names = {item["name"] for item in tools.TOOL_DECLARATIONS}
+    assert "write_message" in declared_names
+    assert "send_message" in declared_names
+    assert not safety.requires_confirmation("write_message", {"text": "Hello"})
+    assert not safety.requires_confirmation("send_message", {"message": "Hello"})
+
+    clipboard_state = {"value": "original_clip"}
+
+    def fake_get() -> str | None:
+        return clipboard_state["value"]
+
+    def fake_set(val: str | None) -> bool:
+        clipboard_state["value"] = val
+        return True
+
+    # 1. type_text with press_enter=True preserves clipboard and presses Enter
+    with (
+        mock.patch.object(tools, "get_clipboard_text", side_effect=fake_get),
+        mock.patch.object(tools, "set_clipboard_text", side_effect=fake_set),
+        mock.patch.object(tools, "_press_combo") as mock_combo,
+        mock.patch.object(tools, "_press_key") as mock_key,
+    ):
+        res_type = dispatcher.execute("type_text", {"text": "Quick note", "press_enter": True})
+    assert res_type["status"] == "ok"
+    assert clipboard_state["value"] == "original_clip"
+    mock_combo.assert_called_once_with(tools.VK_CONTROL, tools.VK_V)
+    mock_key.assert_called_once_with(tools.VK_RETURN)
+
+    # 2. write_message focuses open app window, clicks target box, clears draft, and types without sending
+    with (
+        mock.patch.object(tools, "_enumerate_windows", return_value=[(202, "WhatsApp", 888)]),
+        mock.patch.object(tools._user32, "IsIconic", return_value=False),
+        mock.patch.object(tools._user32, "SetForegroundWindow", return_value=True) as mock_fg,
+        mock.patch.object(dispatcher, "_tool_click_on_screen", return_value={"status": "ok"}) as mock_click,
+        mock.patch.object(tools, "get_clipboard_text", side_effect=fake_get),
+        mock.patch.object(tools, "set_clipboard_text", side_effect=fake_set),
+        mock.patch.object(tools, "_press_combo") as mock_combo,
+        mock.patch.object(tools, "_press_key") as mock_key,
+        mock.patch.object(tools.time, "sleep"),
+    ):
+        res_write = dispatcher.execute(
+            "write_message",
+            {"text": "Draft hello", "target": "Type a message", "app": "WhatsApp", "replace_existing": True},
+        )
+    assert res_write["status"] == "ok"
+    assert clipboard_state["value"] == "original_clip"
+    mock_fg.assert_called_once_with(202)
+    mock_click.assert_called_once_with("Type a message", click_type="click")
+    assert (tools.VK_CONTROL, tools.VK_A) in [c.args for c in mock_combo.call_args_list]
+    assert (tools.VK_BACK,) in [c.args for c in mock_key.call_args_list]
+    assert (tools.VK_RETURN,) not in [c.args for c in mock_key.call_args_list]
+
+    # 3. send_message in active chat sends via Enter
+    with (
+        mock.patch.object(tools, "get_clipboard_text", side_effect=fake_get),
+        mock.patch.object(tools, "set_clipboard_text", side_effect=fake_set),
+        mock.patch.object(tools, "_press_combo") as mock_combo,
+        mock.patch.object(tools, "_press_key") as mock_key,
+        mock.patch.object(tools.time, "sleep"),
+    ):
+        res_active = dispatcher.execute("send_message", {"message": "On my way"})
+    assert res_active["status"] == "ok"
+    assert res_active["method"] == "enter"
+    mock_combo.assert_called_once_with(tools.VK_CONTROL, tools.VK_V)
+    mock_key.assert_called_once_with(tools.VK_RETURN)
+
+    # 4. send_message to contact in WhatsApp searches contact, selects them, types message, and submits
+    with (
+        mock.patch.object(tools, "_enumerate_windows", return_value=[(202, "WhatsApp", 888)]),
+        mock.patch.object(tools._user32, "IsIconic", return_value=False),
+        mock.patch.object(tools._user32, "SetForegroundWindow", return_value=True),
+        mock.patch.object(dispatcher, "_tool_click_on_screen", return_value={"status": "ok"}) as mock_click,
+        mock.patch.object(tools, "get_clipboard_text", side_effect=fake_get),
+        mock.patch.object(tools, "set_clipboard_text", side_effect=fake_set),
+        mock.patch.object(tools, "_press_combo") as mock_combo,
+        mock.patch.object(tools, "_press_key") as mock_key,
+        mock.patch.object(tools.time, "sleep"),
+    ):
+        res_wa = dispatcher.execute(
+            "send_message",
+            {"message": "I will reach in 10 mins", "recipient": "Rahul", "app": "WhatsApp"},
+        )
+    assert res_wa["status"] == "ok"
+    mock_click.assert_called_once_with("Rahul")
+    assert (tools.VK_CONTROL, tools.VK_F) in [c.args for c in mock_combo.call_args_list]
+    assert (tools.VK_RETURN,) in [c.args for c in mock_key.call_args_list]
+
+    # 5. send_message to WhatsApp phone number opens deep link and submits
+    with (
+        mock.patch.object(tools.webbrowser, "open", return_value=True) as mock_browser,
+        mock.patch.object(tools, "_press_key") as mock_key,
+        mock.patch.object(tools.time, "sleep"),
+    ):
+        res_phone = dispatcher.execute(
+            "send_message",
+            {"message": "Check this", "recipient": "+91 98765-43210", "app": "WhatsApp"},
+        )
+    assert res_phone["status"] == "ok"
+    mock_browser.assert_called_once_with("whatsapp://send?phone=919876543210&text=Check%20this", new=2)
+    mock_key.assert_called_once_with(tools.VK_RETURN)
+
+    # 6. send_message to email address opens mailto draft and uses Ctrl+Enter submit
+    with (
+        mock.patch.object(tools.webbrowser, "open", return_value=True) as mock_browser,
+        mock.patch.object(tools, "_press_combo") as mock_combo,
+        mock.patch.object(tools.time, "sleep"),
+    ):
+        res_mail = dispatcher.execute(
+            "send_message",
+            {"message": "Meeting at 4 PM", "recipient": "alex@example.com", "app": "Gmail", "subject": "Sync"},
+        )
+    assert res_mail["status"] == "ok"
+    opened_url = mock_browser.call_args.args[0]
+    assert opened_url.startswith("mailto:alex%40example.com?")
+    assert "subject=Sync" in opened_url
+    assert "body=Meeting+at+4+PM" in opened_url
+    mock_combo.assert_called_once_with(tools.VK_CONTROL, tools.VK_RETURN)
+
+
+def test_voice_and_video_calling(tmp_path: Path) -> None:
+    store = storage.CherryStorage(tmp_path)
+    idx = app_indexer.AppIndexer(store)
+    gate = safety.ConfirmationGate()
+    mock_locator = mock.Mock(return_value=(1180, 72))
+    dispatcher = tools.ToolDispatcher(store, idx, gate, screen_locator=mock_locator)
+
+    declared_names = {item["name"] for item in tools.TOOL_DECLARATIONS}
+    assert "make_call" in declared_names
+    assert "end_call" in declared_names
+    assert not safety.requires_confirmation("make_call", {"recipient": "Rahul"})
+    assert not safety.requires_confirmation("end_call", {})
+
+    # 1. Active open chat voice call clicks UIA 'Audio call'
+    def fake_uia_audio(label: str) -> tuple[int, int, str] | None:
+        return (1200, 80, "Audio call") if label == "Audio call" else None
+
+    with (
+        mock.patch.object(tools, "_find_uia_element_center", side_effect=fake_uia_audio),
+        mock.patch.object(tools, "_click_at_pixel") as mock_click,
+    ):
+        res_open = dispatcher.execute("make_call", {"call_type": "voice"})
+    assert res_open["status"] == "ok"
+    assert res_open["call_type"] == "voice"
+    assert res_open["method"] == "uia"
+    mock_click.assert_called_once_with(1200, 80, click_type="click")
+
+    # 2. Video call to contact in WhatsApp searches contact, then falls back to vision camera button
+    with (
+        mock.patch.object(tools, "_enumerate_windows", return_value=[(303, "WhatsApp", 777)]),
+        mock.patch.object(tools._user32, "IsIconic", return_value=False),
+        mock.patch.object(tools._user32, "SetForegroundWindow", return_value=True),
+        mock.patch.object(dispatcher, "_focus_recipient_chat", return_value={"status": "ok"}) as mock_rcpt,
+        mock.patch.object(tools, "_find_uia_element_center", return_value=None),
+        mock.patch.object(tools, "_click_at_pixel") as mock_click,
+        mock.patch.object(tools.time, "sleep"),
+    ):
+        res_vid = dispatcher.execute(
+            "make_call",
+            {"recipient": "Mom", "app": "WhatsApp", "call_type": "video"},
+        )
+    assert res_vid["status"] == "ok"
+    assert res_vid["call_type"] == "video"
+    assert res_vid["method"] == "vision"
+    mock_rcpt.assert_called_once_with("Mom", app_hint="WhatsApp")
+    mock_click.assert_called_once_with(1180, 72, click_type="click")
+
+    # 3. Phone number without app uses Windows tel: handler
+    with (
+        mock.patch.object(tools.webbrowser, "open", return_value=True) as mock_browser,
+        mock.patch.object(tools, "_find_uia_element_center", return_value=(500, 600, "Call")),
+        mock.patch.object(tools, "_click_at_pixel") as mock_click,
+        mock.patch.object(tools.time, "sleep"),
+    ):
+        res_tel = dispatcher.execute("make_call", {"recipient": "+91 98765-43210"})
+    assert res_tel["status"] == "ok"
+    mock_browser.assert_called_once_with("tel:+919876543210", new=2)
+    mock_click.assert_called_once_with(500, 600, click_type="click")
+
+    # 4. Phone number on WhatsApp opens whatsapp://send?phone=... and triggers voice call
+    with (
+        mock.patch.object(tools.webbrowser, "open", return_value=True) as mock_browser,
+        mock.patch.object(tools, "_find_uia_element_center", side_effect=fake_uia_audio),
+        mock.patch.object(tools, "_click_at_pixel") as mock_click,
+        mock.patch.object(tools.time, "sleep"),
+    ):
+        res_wa_num = dispatcher.execute(
+            "make_call",
+            {"recipient": "+91 98765-43210", "app": "WhatsApp", "call_type": "voice"},
+        )
+    assert res_wa_num["status"] == "ok"
+    mock_browser.assert_called_once_with("whatsapp://send?phone=919876543210", new=2)
+    mock_click.assert_called_once_with(1200, 80, click_type="click")
+
+    # 5. end_call clicks 'End call' UIA button
+    with (
+        mock.patch.object(
+            tools,
+            "_find_uia_element_center",
+            side_effect=lambda lbl: (960, 920, "End call") if lbl == "End call" else None,
+        ),
+        mock.patch.object(tools, "_click_at_pixel") as mock_click,
+    ):
+        res_end = dispatcher.execute("end_call", {})
+    assert res_end["status"] == "ok"
+    mock_click.assert_called_once_with(960, 920, click_type="click")
+
+
+def test_destructive_click_safety_and_audio_responsiveness(tmp_path: Path) -> None:
+    store = storage.CherryStorage(tmp_path)
+    idx = app_indexer.AppIndexer(store)
+    gate = safety.ConfirmationGate()
+    dispatcher = tools.ToolDispatcher(store, idx, gate)
+
+    # 1. UIA fuzzy scoring must NOT confuse 'Select message' or 'Delete for everyone' with wrong buttons
+    assert tools._score_uia_name("Select message", "Type a message to Punith .") < 70.0
+    assert tools._score_uia_name("Delete for everyone", "Delete") < 70.0
+    assert tools._score_uia_name("Punith", "Punith . 3:42 pm") >= 90.0
+
+    # 2. Destructive UI clicks & delete keys require explicit confirmation
+    assert safety.requires_confirmation("click_on_screen", {"target": "Delete"})
+    assert safety.requires_confirmation("click_on_screen", {"target": "Delete chat"})
+    assert safety.requires_confirmation("click_ui_element", {"description": "Click top delete icon", "bbox": [1, 2, 3, 4]})
+    assert safety.requires_confirmation("click_website_text", {"text": "Remove item"})
+    assert safety.requires_confirmation("press_key_action", {"key": "delete"})
+    assert not safety.requires_confirmation("click_on_screen", {"target": "Downloads"})
+
+    with mock.patch.object(tools, "_click_at_pixel") as mock_click:
+        res = dispatcher.execute("click_on_screen", {"target": "Delete chat"})
+    assert res["status"] == "confirm_required"
+    mock_click.assert_not_called()
+
+    # 3. Default Echo Guard preserves normal user voice (~700 raw RMS) for interruption/responses
+    aio = audio_io.AudioIO(echo_guard=True)
+    assert aio.echo_duck_factor >= 0.35
+    aio._last_playback_ts = 1e12  # Simulate speaker active
+    normal_speech = np.full(640, 700, dtype=np.int16)
+    pcm_out, rms_out = aio.process_mic_frame(normal_speech)
+    assert len(pcm_out) == normal_speech.nbytes
+    assert rms_out > 0.05
+
+
+
 

@@ -67,7 +67,20 @@ def build_system_instruction(cfg: CherryConfig, storage: CherryStorage) -> str:
         "- Use the provided structured tools to interact with Windows. Never invent raw shell commands.\n"
         "- For YouTube: use `play_youtube(query)` whenever the user asks to play a video, song, or topic "
         "(it automatically resolves and plays the top matching video). Use `open_url` (not `open_app`) for websites like YouTube.\n"
+        "- For Writing & Sending Messages: use `write_message(text, target, app, replace_existing)` to type/draft a message without sending yet, "
+        "`send_message(message, recipient, app, subject, send_key)` to write and send a message in the active chat or a specific messaging app "
+        "(e.g., WhatsApp, Teams, Telegram, Discord, Slack, Phone Link, Gmail/Outlook email), and `type_text(text, press_enter)` for quick inline typing. "
+        "Examples: 'Write hello team and send it' -> `send_message(message='hello team')`; "
+        "'Message Rahul on WhatsApp saying I am coming' -> `send_message(message='I am coming', recipient='Rahul', app='WhatsApp')`; "
+        "'Rahul ki WhatsApp lo on the way ani pampu' -> `send_message(message='on the way', recipient='Rahul', app='WhatsApp')`.\n"
+        "- For Calling: use `make_call(recipient, app, call_type)` to start a voice or video call "
+        "(e.g., WhatsApp, Phone Link / `tel:`, Microsoft Teams, Telegram, Discord, or the active chat), "
+        "and `end_call()` to hang up or leave an active call. "
+        "Examples: 'Call Rahul on WhatsApp' -> `make_call(recipient='Rahul', app='WhatsApp', call_type='voice')`; "
+        "'Video call Mom' -> `make_call(recipient='Mom', call_type='video')`; "
+        "'Rahul ki call chey' -> `make_call(recipient='Rahul', call_type='voice')`.\n"
         "- For Screen Access & Universal Clicking: use `click_on_screen(target, click_type)` to find and click ANY button, folder, file, icon, link, or UI element in ANY application (use `click_type='double_click'` to open folders/files in File Explorer or Desktop icons, and `click_type='right_click'` for context menus). Use `scroll_screen(direction, amount)` and `press_key_action(key)` (e.g. 'enter', 'alt+up', 'alt+left', 'ctrl+l') to navigate File Explorer or apps, `open_folder(location)` to open Downloads/Documents/Desktop/Recycle Bin/This PC, and `inspect_screen(question)` / `toggle_screen_vision(enabled)` for reading the screen.\n"
+        "- CRITICAL Deletion & Destructive Click Safety: NEVER click 'Delete chat', 'Clear chat', top-bar chat trash icons, or any 'Delete' confirmation dialog unless you have visually verified the EXACT option (e.g. 'Delete for everyone' vs 'Delete chat') AND received explicit user confirmation. If the user says 'No', 'Stop', or 'Cancel' at any point, abort immediately and cancel any pending action.\n"
         "- For Window & Tab Management: use `minimize_active_window()` / `maximize_active_window()` for the current tab/window, "
         "`minimize_app(name)` / `maximize_app(name)` for a named app, `minimize_all_apps()` to minimize all open windows/tabs, "
         "and `control_browser_tab(action)` for new/next/prev/reopen/close/minimize/maximize tab actions.\n"
@@ -1133,6 +1146,15 @@ class CherryRuntime:
                         prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.cfg.voice_name)
                     )
                 ),
+                realtime_input_config=types.RealtimeInputConfig(
+                    activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+                    automatic_activity_detection=types.AutomaticActivityDetection(
+                        start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                        end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                        prefix_padding_ms=250,
+                        silence_duration_ms=700,
+                    ),
+                ),
                 system_instruction=build_system_instruction(self.cfg, self.storage),
                 tools=[types.Tool(function_declarations=TOOL_DECLARATIONS)],
                 input_audio_transcription=types.AudioTranscriptionConfig(),
@@ -1204,83 +1226,110 @@ class CherryRuntime:
         async def receiver_loop() -> None:
             user_buf: list[str] = []
             cherry_buf: list[str] = []
+            pending_tool_tasks: set[asyncio.Task[None]] = set()
+            cancel_words = ("no", "cancel", "stop", "don't", "dont", "abort", "nope", "వద్దు", "క్యాన్సిల్")
 
-            while not self._async_stop.is_set():
-                received_any = False
-                async for response in session.receive():
-                    received_any = True
-                    if self._async_stop.is_set():
+            async def _dispatch_tool_calls(function_calls: list[Any]) -> None:
+                fn_responses = []
+                for fc in function_calls:
+                    fn_name = getattr(fc, "name", "")
+                    fn_args = dict(getattr(fc, "args", {}) or {})
+                    call_id = getattr(fc, "id", None)
+
+                    result = await asyncio.to_thread(self.dispatcher.execute, fn_name, fn_args)
+
+                    if result.get("status") != "confirm_required" and self.hud is not None:
+                        self.hud.clear_confirmation(result.get("confirmation_id"))
+
+                    self._log_and_show(
+                        "tool",
+                        f"{fn_name} -> {result.get('message', result.get('status'))}",
+                        {"tool": fn_name, "args": fn_args, "status": result.get("status")},
+                    )
+                    fn_responses.append(
+                        types.FunctionResponse(id=call_id, name=fn_name, response=result)
+                    )
+                if not self._async_stop.is_set() and fn_responses:
+                    await session.send_tool_response(function_responses=fn_responses)
+
+            try:
+                while not self._async_stop.is_set():
+                    received_any = False
+                    async for response in session.receive():
+                        received_any = True
+                        if self._async_stop.is_set():
+                            break
+
+                        # Handle server audio/text content
+                        server_content = getattr(response, "server_content", None)
+                        if server_content is not None:
+                            in_tr = getattr(server_content, "input_transcription", None)
+                            if in_tr and getattr(in_tr, "text", None):
+                                user_buf.append(in_tr.text)
+
+                            out_tr = getattr(server_content, "output_transcription", None)
+                            if out_tr and getattr(out_tr, "text", None):
+                                cherry_buf.append(out_tr.text)
+
+                            model_turn = getattr(server_content, "model_turn", None)
+                            if model_turn and getattr(model_turn, "parts", None):
+                                for part in model_turn.parts:
+                                    inline = getattr(part, "inline_data", None)
+                                    if inline and getattr(inline, "data", None) and self.audio is not None:
+                                        if not self.sleeping:
+                                            self._set_status("Speaking")
+                                            self.audio.play_audio_chunk(inline.data)
+                                    elif getattr(part, "text", None):
+                                        cherry_buf.append(part.text)
+
+                            if getattr(server_content, "interrupted", False) and self.audio is not None:
+                                self.audio.clear_playback()
+
+                            if getattr(server_content, "turn_complete", False):
+                                user_text = "".join(user_buf).strip()
+                                user_buf.clear()
+                                if user_text:
+                                    self._log_and_show("user", user_text)
+                                    low_u = user_text.lower()
+                                    if self.gate.get_latest() is not None and any(w in low_u for w in cancel_words):
+                                        res_cancel = self.dispatcher.execute(
+                                            "confirm_pending_action",
+                                            {"allow": False},
+                                            confirmed=True,
+                                        )
+                                        if self.hud is not None:
+                                            self.hud.clear_confirmation()
+                                        self._log_and_show("tool", res_cancel.get("message", "Cancelled pending action."))
+                                    if self.is_self_shutdown_phrase(user_text):
+                                        self.request_self_shutdown(delay_sec=2.0)
+                                    elif self.cfg.sleep_phrase in low_u:
+                                        self.toggle_sleep(True)
+
+                                cherry_text = "".join(cherry_buf).strip()
+                                cherry_buf.clear()
+                                if cherry_text:
+                                    self._log_and_show("cherry", cherry_text)
+
+                                if not self.sleeping:
+                                    self._set_status("Listening")
+
+                        # Handle structured tool calls asynchronously so audio/interruption keeps flowing
+                        tool_call = getattr(response, "tool_call", None)
+                        if tool_call and getattr(tool_call, "function_calls", None):
+                            t = asyncio.create_task(
+                                _dispatch_tool_calls(list(tool_call.function_calls)),
+                                name="cherry-tool-dispatch",
+                            )
+                            pending_tool_tasks.add(t)
+                            t.add_done_callback(pending_tool_tasks.discard)
+
+                    if not received_any:
                         break
-
-                    # Handle server audio/text content
-                    server_content = getattr(response, "server_content", None)
-                    if server_content is not None:
-                        in_tr = getattr(server_content, "input_transcription", None)
-                        if in_tr and getattr(in_tr, "text", None):
-                            user_buf.append(in_tr.text)
-
-                        out_tr = getattr(server_content, "output_transcription", None)
-                        if out_tr and getattr(out_tr, "text", None):
-                            cherry_buf.append(out_tr.text)
-
-                        model_turn = getattr(server_content, "model_turn", None)
-                        if model_turn and getattr(model_turn, "parts", None):
-                            for part in model_turn.parts:
-                                inline = getattr(part, "inline_data", None)
-                                if inline and getattr(inline, "data", None) and self.audio is not None:
-                                    if not self.sleeping:
-                                        self._set_status("Speaking")
-                                        self.audio.play_audio_chunk(inline.data)
-                                elif getattr(part, "text", None):
-                                    cherry_buf.append(part.text)
-
-                        if getattr(server_content, "interrupted", False) and self.audio is not None:
-                            self.audio.clear_playback()
-
-                        if getattr(server_content, "turn_complete", False):
-                            user_text = "".join(user_buf).strip()
-                            user_buf.clear()
-                            if user_text:
-                                self._log_and_show("user", user_text)
-                                if self.is_self_shutdown_phrase(user_text):
-                                    self.request_self_shutdown(delay_sec=2.0)
-                                elif self.cfg.sleep_phrase in user_text.lower():
-                                    self.toggle_sleep(True)
-
-                            cherry_text = "".join(cherry_buf).strip()
-                            cherry_buf.clear()
-                            if cherry_text:
-                                self._log_and_show("cherry", cherry_text)
-
-                            if not self.sleeping:
-                                self._set_status("Listening")
-
-                    # Handle structured tool calls
-                    tool_call = getattr(response, "tool_call", None)
-                    if tool_call and getattr(tool_call, "function_calls", None):
-                        fn_responses = []
-                        for fc in tool_call.function_calls:
-                            fn_name = getattr(fc, "name", "")
-                            fn_args = dict(getattr(fc, "args", {}) or {})
-                            call_id = getattr(fc, "id", None)
-
-                            result = await asyncio.to_thread(self.dispatcher.execute, fn_name, fn_args)
-
-                            if result.get("status") != "confirm_required" and self.hud is not None:
-                                self.hud.clear_confirmation(result.get("confirmation_id"))
-
-                            self._log_and_show(
-                                "tool",
-                                f"{fn_name} -> {result.get('message', result.get('status'))}",
-                                {"tool": fn_name, "args": fn_args, "status": result.get("status")},
-                            )
-                            fn_responses.append(
-                                types.FunctionResponse(id=call_id, name=fn_name, response=result)
-                            )
-                        await session.send_tool_response(function_responses=fn_responses)
-
-                if not received_any:
-                    break
+            finally:
+                for t in list(pending_tool_tasks):
+                    t.cancel()
+                if pending_tool_tasks:
+                    await asyncio.gather(*pending_tool_tasks, return_exceptions=True)
 
         async def stop_watcher() -> None:
             await self._async_stop.wait()

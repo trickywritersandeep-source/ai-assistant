@@ -43,7 +43,9 @@ VK_RIGHT = 0x27
 VK_DOWN = 0x28
 VK_A = 0x41
 VK_C = 0x43
+VK_E = 0x45
 VK_F = 0x46
+VK_K = 0x4B
 VK_L = 0x4C
 VK_T = 0x54
 VK_V = 0x56
@@ -96,9 +98,45 @@ SAFE_KEY_ACTIONS: dict[str, tuple[int, ...]] = {
     "ctrl+c": (VK_CONTROL, VK_C),
     "ctrl+v": (VK_CONTROL, VK_V),
     "ctrl+z": (VK_CONTROL, VK_Z),
+    "ctrl+enter": (VK_CONTROL, VK_RETURN),
     "f2": (VK_F2,),
     "f5": (VK_F5,),
 }
+
+MESSAGING_WEB_URLS: dict[str, str] = {
+    "whatsapp": "https://web.whatsapp.com",
+    "whatsapp web": "https://web.whatsapp.com",
+    "telegram": "https://web.telegram.org",
+    "telegram web": "https://web.telegram.org",
+    "discord": "https://discord.com/app",
+    "slack": "https://app.slack.com",
+    "teams": "https://teams.microsoft.com",
+    "microsoft teams": "https://teams.microsoft.com",
+    "gmail": "https://mail.google.com",
+    "instagram": "https://www.instagram.com/direct/inbox/",
+    "chatgpt": "https://chatgpt.com",
+}
+
+APP_SEARCH_SHORTCUTS: dict[str, tuple[int, ...]] = {
+    "discord": (VK_CONTROL, VK_K),
+    "slack": (VK_CONTROL, VK_K),
+    "teams": (VK_CONTROL, VK_E),
+    "microsoft teams": (VK_CONTROL, VK_E),
+    "whatsapp": (VK_CONTROL, VK_F),
+    "telegram": (VK_CONTROL, VK_F),
+    "phone link": (VK_CONTROL, VK_F),
+}
+
+CALLING_APP_HINTS: tuple[tuple[str, str], ...] = (
+    ("whatsapp", "WhatsApp"),
+    ("phone link", "Phone Link"),
+    ("microsoft teams", "Microsoft Teams"),
+    ("teams", "Microsoft Teams"),
+    ("telegram", "Telegram"),
+    ("discord", "Discord"),
+    ("zoom", "Zoom"),
+    ("google meet", "Google Meet"),
+)
 
 
 # ----------------------------------------------------------------------
@@ -137,6 +175,14 @@ if sys.platform == "win32":
     _user32.CreateWindowExW.restype = wintypes.HWND
     _user32.DestroyWindow.argtypes = [wintypes.HWND]
     _user32.DestroyWindow.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
 
     _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     _kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -351,12 +397,30 @@ def _score_uia_name(target: str, candidate: str) -> float:
         return 0.0
     if t == c:
         return 100.0
-    if t in c:
-        return 90.0 + min(8.0, len(t) / max(1.0, len(c)) * 8.0)
+
+    t_words = re.findall(r"\w+", t)
+    c_words = re.findall(r"\w+", c)
+
+    if len(t_words) >= 2:
+        if t in c:
+            return 90.0 + min(8.0, len(t) / max(1.0, len(c)) * 8.0)
+        # Never let a much shorter label (e.g. 'Delete') satisfy a specific phrase ('Delete for everyone')
+        if len(c) < len(t) * 0.65:
+            return 0.0
+        overlap = len(set(t_words) & set(c_words)) / len(set(t_words))
+        if overlap < 0.65:
+            return 0.0
+    else:
+        if re.search(rf"(?<!\w){re.escape(t)}(?!\w)", c):
+            if c.startswith(t) and len(c_words) <= 5:
+                return 92.0
+            if len(c_words) <= 3:
+                return 86.0
+
     try:
         from rapidfuzz import fuzz  # type: ignore
 
-        return float(fuzz.WRatio(t, c))
+        return float(fuzz.token_sort_ratio(t, c))
     except ImportError:
         import difflib
 
@@ -585,13 +649,110 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "type_text",
-        "description": "Type text into the focused window using clipboard-safe Ctrl+V while preserving the previous clipboard.",
+        "description": "Type text into the focused window using clipboard-safe Ctrl+V while preserving the previous clipboard. Optionally press Enter afterward.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "text": {"type": "STRING", "description": "Text to paste/type at the current cursor position."}
+                "text": {"type": "STRING", "description": "Text to paste/type at the current cursor position."},
+                "press_enter": {
+                    "type": "BOOLEAN",
+                    "description": "Optional: press Enter after typing (default False).",
+                },
             },
             "required": ["text"],
+        },
+    },
+    {
+        "name": "write_message",
+        "description": (
+            "Write or draft a message into the active chat/text box (or into a named target field / app) "
+            "WITHOUT sending it. Preserves the user's previous clipboard."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "text": {"type": "STRING", "description": "Message text to write."},
+                "target": {
+                    "type": "STRING",
+                    "description": "Optional visible input field label to click first (e.g., 'Type a message', 'Message', 'Reply').",
+                },
+                "app": {
+                    "type": "STRING",
+                    "description": "Optional app or website name to focus or open first (e.g., 'WhatsApp', 'Teams', 'Outlook', 'Gmail').",
+                },
+                "replace_existing": {
+                    "type": "BOOLEAN",
+                    "description": "Optional: clear existing draft text via Ctrl+A + Backspace before writing (default False).",
+                },
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "send_message",
+        "description": (
+            "Write and send a message in the active chat or to a specific contact/recipient in a messaging or email app "
+            "(WhatsApp, Teams, Telegram, Discord, Slack, Phone Link, Outlook, Gmail, or the current active window)."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "message": {"type": "STRING", "description": "Message content to write and send."},
+                "recipient": {
+                    "type": "STRING",
+                    "description": "Optional contact name, phone number, or email address to message.",
+                },
+                "app": {
+                    "type": "STRING",
+                    "description": "Optional messaging/email app or site (e.g., 'WhatsApp', 'Teams', 'Telegram', 'Discord', 'Slack', 'Phone Link', 'Outlook', 'Gmail').",
+                },
+                "subject": {
+                    "type": "STRING",
+                    "description": "Optional email subject (used for email / mailto).",
+                },
+                "send_key": {
+                    "type": "STRING",
+                    "description": "How to submit after typing: 'enter' (default), 'ctrl+enter' (for emails/multiline), or 'click_send'.",
+                },
+                "press_send": {
+                    "type": "BOOLEAN",
+                    "description": "Whether to send immediately after writing (default True; set False to only compose/draft).",
+                },
+            },
+            "required": ["message"],
+        },
+    },
+    {
+        "name": "make_call",
+        "description": (
+            "Start a voice or video call to a contact or phone number in a calling app "
+            "(WhatsApp, Phone Link, Microsoft Teams, Telegram, Discord, or the currently open chat), "
+            "or dial a phone number via Windows tel: link."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "recipient": {
+                    "type": "STRING",
+                    "description": "Optional contact name or phone number to call (omit to call in the open chat).",
+                },
+                "app": {
+                    "type": "STRING",
+                    "description": "Optional app to call through (e.g., 'WhatsApp', 'Phone Link', 'Microsoft Teams', 'Telegram', 'Discord').",
+                },
+                "call_type": {
+                    "type": "STRING",
+                    "description": "Call mode: 'voice' (default) or 'video'.",
+                },
+            },
+        },
+    },
+    {
+        "name": "end_call",
+        "description": "Hang up or leave the currently active voice or video call.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {},
         },
     },
     {
@@ -1217,7 +1378,7 @@ class ToolDispatcher:
         except Exception as exc:
             return {"status": "error", "message": f"Failed to set brightness: {exc}"}
 
-    def _tool_type_text(self, text: str) -> dict[str, Any]:
+    def _tool_type_text(self, text: str, press_enter: bool = False) -> dict[str, Any]:
         if sys.platform != "win32":
             return {"status": "error", "message": "type_text requires Windows clipboard and SendInput."}
         if text is None:
@@ -1231,9 +1392,380 @@ class ToolDispatcher:
             _press_combo(VK_CONTROL, VK_V)
             # Allow target application time to consume clipboard before restoring
             time.sleep(0.08)
+            if press_enter:
+                _press_key(VK_RETURN)
             return {"status": "ok", "message": f"Typed {len(text)} character(s) via clipboard-safe Ctrl+V."}
         finally:
             set_clipboard_text(previous_clipboard)
+
+    def _focus_or_launch_app(self, app_name: str) -> dict[str, Any]:
+        """Bring an existing matching window to the foreground, or launch the app/web chat."""
+        query = (app_name or "").strip()
+        if not query:
+            return {"status": "ok", "message": "Using active window."}
+        low = query.lower()
+
+        if sys.platform == "win32":
+            for hwnd, title, _pid in _enumerate_windows():
+                if self._is_ignored_window_title(title):
+                    continue
+                if low in title.lower():
+                    if hasattr(_user32, "IsIconic") and _user32.IsIconic(hwnd):
+                        _user32.ShowWindow(hwnd, SW_RESTORE)
+                    _user32.SetForegroundWindow(hwnd)
+                    time.sleep(0.2)
+                    return {"status": "ok", "message": f"Focused '{title}'.", "focused": True}
+
+        if low in MESSAGING_WEB_URLS and ("web" in low or low in {"gmail", "instagram", "chatgpt"}):
+            res = self._tool_open_url(MESSAGING_WEB_URLS[low])
+            time.sleep(1.0)
+            return res
+
+        open_res = self._tool_open_app(query)
+        if open_res.get("status") == "ok":
+            time.sleep(1.0)
+            return open_res
+
+        if low in MESSAGING_WEB_URLS:
+            res = self._tool_open_url(MESSAGING_WEB_URLS[low])
+            time.sleep(1.2)
+            return res
+        return open_res
+
+    def _focus_recipient_chat(self, recipient: str, app_hint: str = "") -> dict[str, Any]:
+        """Search for and open a recipient conversation inside the focused messaging app."""
+        target = (recipient or "").strip()
+        if not target:
+            return {"status": "ok", "message": "No recipient search needed."}
+
+        low_app = (app_hint or "").strip().lower()
+        shortcut = next((sc for key, sc in APP_SEARCH_SHORTCUTS.items() if key in low_app), None)
+        if shortcut is not None:
+            _press_combo(*shortcut)
+        else:
+            search_click = self._tool_click_on_screen("Search")
+            if search_click.get("status") != "ok":
+                _press_combo(VK_CONTROL, VK_F)
+
+        time.sleep(0.15)
+        _press_combo(VK_CONTROL, VK_A)
+        _press_key(VK_BACK)
+        paste_res = self._tool_type_text(target)
+        if paste_res.get("status") != "ok":
+            return paste_res
+
+        time.sleep(0.55)
+        click_res = self._tool_click_on_screen(target)
+        if click_res.get("status") == "ok":
+            time.sleep(0.2)
+            return click_res
+
+        _press_key(VK_RETURN)
+        time.sleep(0.25)
+        return {"status": "ok", "message": f"Selected top search result for '{target}'."}
+
+    def _submit_message_input(self, send_key: str = "enter") -> dict[str, Any]:
+        """Submit the currently drafted message via Enter, Ctrl+Enter, or Send button click."""
+        mode = (send_key or "enter").strip().lower().replace(" ", "")
+        if mode in {"ctrl+enter", "ctrl+return"}:
+            _press_combo(VK_CONTROL, VK_RETURN)
+            return {"status": "ok", "method": "ctrl+enter"}
+        if mode in {"click_send", "button", "send_button"}:
+            res = self._tool_click_on_screen("Send", click_type="click")
+            if res.get("status") == "ok":
+                return {"status": "ok", "method": "click_send"}
+        _press_key(VK_RETURN)
+        return {"status": "ok", "method": "enter"}
+
+    def _tool_write_message(
+        self,
+        text: str,
+        target: str | None = None,
+        app: str | None = None,
+        replace_existing: bool = False,
+    ) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"status": "error", "message": "write_message requires Windows."}
+        content = "" if text is None else str(text)
+        if not content.strip():
+            return {"status": "error", "message": "Message text cannot be empty."}
+
+        if app and app.strip():
+            app_res = self._focus_or_launch_app(app)
+            if app_res.get("status") == "error":
+                return app_res
+
+        if target and target.strip():
+            click_res = self._tool_click_on_screen(target.strip(), click_type="click")
+            if click_res.get("status") != "ok":
+                return click_res
+            time.sleep(0.1)
+
+        if replace_existing:
+            _press_combo(VK_CONTROL, VK_A)
+            time.sleep(0.05)
+            _press_key(VK_BACK)
+            time.sleep(0.05)
+
+        type_res = self._tool_type_text(content)
+        if type_res.get("status") != "ok":
+            return type_res
+        return {"status": "ok", "message": f"Wrote message ({len(content)} character(s))."}
+
+    def _tool_send_message(
+        self,
+        message: str,
+        recipient: str | None = None,
+        app: str | None = None,
+        subject: str | None = None,
+        send_key: str = "enter",
+        press_send: bool = True,
+    ) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"status": "error", "message": "send_message requires Windows."}
+        body = "" if message is None else str(message)
+        if not body.strip():
+            return {"status": "error", "message": "Message cannot be empty."}
+
+        target_recipient = (recipient or "").strip()
+        target_app = (app or "").strip()
+        low_app = target_app.lower()
+
+        # Email mailto fast path when recipient is an email address
+        if target_recipient and "@" in target_recipient and (
+            not low_app or any(hint in low_app for hint in ("mail", "gmail", "outlook", "email"))
+        ):
+            params = {"body": body}
+            if subject and subject.strip():
+                params["subject"] = subject.strip()
+            mailto_url = f"mailto:{urllib.parse.quote(target_recipient)}?{urllib.parse.urlencode(params)}"
+            if not webbrowser.open(mailto_url, new=2):
+                return {"status": "error", "message": f"Failed to open email draft for '{target_recipient}'."}
+            if press_send:
+                time.sleep(1.0)
+                if send_key.strip().lower() == "click_send":
+                    self._submit_message_input("click_send")
+                else:
+                    self._submit_message_input("ctrl+enter")
+            return {
+                "status": "ok",
+                "message": f"{'Prepared and sent' if press_send else 'Prepared'} email to {target_recipient}.",
+                "recipient": target_recipient,
+            }
+
+        # WhatsApp phone-number deep link fast path
+        _tel_val, digits_only = self._extract_phone_digits(target_recipient)
+        if digits_only and "whatsapp" in low_app:
+            encoded = urllib.parse.quote(body)
+            wa_uri = f"whatsapp://send?phone={digits_only}&text={encoded}"
+            opened = webbrowser.open(wa_uri, new=2)
+            if not opened:
+                opened = webbrowser.open(f"https://wa.me/{digits_only}?text={encoded}", new=2)
+            if not opened:
+                return {"status": "error", "message": f"Failed to open WhatsApp chat for '{target_recipient}'."}
+            if press_send:
+                time.sleep(1.3)
+                self._submit_message_input(send_key)
+            return {
+                "status": "ok",
+                "message": f"{'Sent' if press_send else 'Drafted'} WhatsApp message to {target_recipient}.",
+                "recipient": target_recipient,
+            }
+
+        # General messaging / active chat flow
+        if target_app:
+            app_res = self._focus_or_launch_app(target_app)
+            if app_res.get("status") == "error":
+                return app_res
+
+        if target_recipient:
+            rcpt_res = self._focus_recipient_chat(target_recipient, app_hint=target_app)
+            if rcpt_res.get("status") == "error":
+                return rcpt_res
+
+        type_res = self._tool_type_text(body)
+        if type_res.get("status") != "ok":
+            return type_res
+
+        if not press_send:
+            return {
+                "status": "ok",
+                "message": f"Drafted message{' for ' + target_recipient if target_recipient else ''}.",
+            }
+
+        time.sleep(0.06)
+        submit_res = self._submit_message_input(send_key)
+        return {
+            "status": "ok",
+            "message": f"Sent message{' to ' + target_recipient if target_recipient else ''}.",
+            "method": submit_res.get("method", "enter"),
+        }
+
+    @staticmethod
+    def _extract_phone_digits(recipient: str) -> tuple[str, str]:
+        """Return (tel_uri_value, digits_only) if recipient looks like a phone number, else ('', '')."""
+        raw = (recipient or "").strip()
+        if not raw or any(ch.isalpha() for ch in raw):
+            return ("", "")
+        digits_only = re.sub(r"[^\d]", "", raw)
+        if len(digits_only) < 7:
+            return ("", "")
+        tel_value = f"+{digits_only}" if raw.startswith("+") else digits_only
+        return (tel_value, digits_only)
+
+    def _resolve_calling_app(self, app: str | None, is_phone_number: bool) -> str:
+        """Pick the requested app, or detect an already-open calling app, defaulting to WhatsApp."""
+        explicit = (app or "").strip()
+        if explicit:
+            return explicit
+        if is_phone_number:
+            return "phone"
+        if sys.platform == "win32":
+            for _hwnd, title, _pid in _enumerate_windows():
+                if self._is_ignored_window_title(title):
+                    continue
+                low_title = title.lower()
+                for hint, canonical in CALLING_APP_HINTS:
+                    if hint in low_title:
+                        return canonical
+        return "WhatsApp"
+
+    def _click_first_matching_target(
+        self,
+        targets: tuple[str, ...],
+        vision_description: str,
+        click_type: str = "click",
+    ) -> dict[str, Any]:
+        """Try UIA lookup across all candidate labels first, then invoke visual locator once."""
+        for label in targets:
+            uia_hit = _find_uia_element_center(label)
+            if uia_hit is not None:
+                px, py, matched_name = uia_hit
+                _click_at_pixel(px, py, click_type=click_type)
+                return {
+                    "status": "ok",
+                    "message": f"Clicked '{matched_name}' at ({px}, {py}).",
+                    "method": "uia",
+                    "coordinates": {"x": px, "y": py},
+                }
+
+        if self.screen_locator is not None:
+            coords = self.screen_locator(vision_description)
+            if coords is not None:
+                px, py = coords
+                _click_at_pixel(px, py, click_type=click_type)
+                return {
+                    "status": "ok",
+                    "message": f"Clicked '{vision_description}' at ({px}, {py}).",
+                    "method": "vision",
+                    "coordinates": {"x": px, "y": py},
+                }
+
+        return {
+            "status": "error",
+            "message": f"Could not find UI button ({', '.join(targets)}) on screen.",
+        }
+
+    def _tool_make_call(
+        self,
+        recipient: str | None = None,
+        app: str | None = None,
+        call_type: str = "voice",
+    ) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"status": "error", "message": "make_call requires Windows."}
+
+        mode = "video" if "video" in (call_type or "voice").strip().lower() else "voice"
+        target_recipient = (recipient or "").strip()
+        target_app = (app or "").strip()
+
+        if mode == "video":
+            call_targets = ("Video call", "Start video call", "Start a video call", "Video")
+            vision_prompt = "Video call camera icon button in the active chat or call header"
+        else:
+            call_targets = ("Voice call", "Audio call", "Start voice call", "Start an audio call", "Call", "Dial")
+            vision_prompt = "Voice call phone receiver icon button in the active chat or call header"
+
+        tel_value, digits_only = self._extract_phone_digits(target_recipient)
+        low_app = target_app.lower()
+
+        # Phone number via WhatsApp deep link
+        if digits_only and "whatsapp" in low_app:
+            opened = webbrowser.open(f"whatsapp://send?phone={digits_only}", new=2)
+            if not opened:
+                opened = webbrowser.open(f"https://wa.me/{digits_only}", new=2)
+            if not opened:
+                return {"status": "error", "message": f"Failed to open WhatsApp for '{target_recipient}'."}
+            time.sleep(1.3)
+            click_res = self._click_first_matching_target(call_targets, vision_prompt)
+            if click_res.get("status") != "ok":
+                return click_res
+            return {
+                "status": "ok",
+                "message": f"Started WhatsApp {mode} call to {target_recipient}.",
+                "recipient": target_recipient,
+                "app": "WhatsApp",
+                "call_type": mode,
+                "method": click_res.get("method"),
+            }
+
+        # Phone number via Windows tel: / Phone Link
+        if digits_only and (not low_app or low_app in {"phone", "phone link", "mobile", "dialer"}):
+            if not webbrowser.open(f"tel:{tel_value}", new=2):
+                return {"status": "error", "message": f"Failed to dial '{target_recipient}' via tel: handler."}
+            time.sleep(1.0)
+            for label in ("Call", "Dial"):
+                uia_hit = _find_uia_element_center(label)
+                if uia_hit is not None:
+                    px, py, _matched = uia_hit
+                    _click_at_pixel(px, py, click_type="click")
+                    break
+            return {
+                "status": "ok",
+                "message": f"Dialing {target_recipient} via Phone Link / tel handler.",
+                "recipient": target_recipient,
+                "call_type": "voice",
+            }
+
+        # General calling app / contact / active chat flow
+        chosen_app = self._resolve_calling_app(target_app, False) if (target_app or target_recipient) else ""
+        if chosen_app:
+            app_res = self._focus_or_launch_app(chosen_app)
+            if app_res.get("status") == "error":
+                return app_res
+
+        if target_recipient:
+            rcpt_res = self._focus_recipient_chat(target_recipient, app_hint=chosen_app)
+            if rcpt_res.get("status") == "error":
+                return rcpt_res
+
+        click_res = self._click_first_matching_target(call_targets, vision_prompt)
+        if click_res.get("status") != "ok":
+            return click_res
+
+        target_desc = f" to {target_recipient}" if target_recipient else ""
+        app_desc = f" in {chosen_app}" if chosen_app else ""
+        return {
+            "status": "ok",
+            "message": f"Started {mode} call{target_desc}{app_desc}.",
+            "recipient": target_recipient or None,
+            "app": chosen_app or None,
+            "call_type": mode,
+            "method": click_res.get("method"),
+        }
+
+    def _tool_end_call(self) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"status": "error", "message": "end_call requires Windows."}
+        end_targets = ("End call", "Leave", "Hang up", "Disconnect", "Leave call")
+        res = self._click_first_matching_target(end_targets, "Red end call or hang up phone button")
+        if res.get("status") != "ok":
+            return res
+        return {
+            "status": "ok",
+            "message": "Ended the active call.",
+            "method": res.get("method"),
+        }
 
     def _tool_click_website_text(self, text: str) -> dict[str, Any]:
         target = (text or "").strip()
@@ -1264,6 +1796,24 @@ class ToolDispatcher:
         uia_hit = _find_uia_element_center(label)
         if uia_hit is not None:
             px, py, matched_name = uia_hit
+            if (
+                matched_name.strip().lower() != label.lower()
+                and evaluate_safety("click_on_screen", {"target": matched_name}).requires_confirmation
+            ):
+                req = self.gate.create_request(
+                    "click_on_screen",
+                    {"target": matched_name, "click_type": click_type},
+                    f"Matched UI button '{matched_name}' (while looking for '{label}') may delete or remove content.",
+                )
+                return {
+                    "status": "confirm_required",
+                    "confirmation_id": req.confirmation_id,
+                    "tool": "click_on_screen",
+                    "message": (
+                        f"Confirmation required: Matched destructive UI element '{matched_name}'. "
+                        "Please say Allow or Cancel, or click the HUD button."
+                    ),
+                }
             _click_at_pixel(px, py, click_type=click_type)
             return {
                 "status": "ok",

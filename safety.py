@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 import threading
 import uuid
@@ -35,6 +36,12 @@ EDITOR_APP_HINTS = (
 
 UNSAVED_TITLE_MARKERS = ("*", "●", "•", "unsaved", "modified", "untitled")
 
+DESTRUCTIVE_UI_PATTERN = re.compile(
+    r"\b(delete|clear\s+chat|erase|remove|trash|empty\s+recycle|uninstall|format|purge|discard|wipe|permanently)\b",
+    re.IGNORECASE,
+)
+DESTRUCTIVE_KEY_ACTIONS = frozenset({"delete", "del", "shift+delete", "shift+del"})
+
 DESTRUCTIVE_TOOLS = frozenset(
     {
         "delete_file",
@@ -61,6 +68,10 @@ KNOWN_SAFE_TOOLS = frozenset(
         "control_volume",
         "control_brightness",
         "type_text",
+        "write_message",
+        "send_message",
+        "make_call",
+        "end_call",
         "click_website_text",
         "click_ui_element",
         "click_on_screen",
@@ -174,6 +185,27 @@ def evaluate_safety(tool_name: str, args: dict[str, Any] | None = None) -> Safet
                             f"Macro contains sensitive step ({sub_decision.reason})",
                             sub_decision.risk_level,
                         )
+        return SafetyDecision(False, "", "low")
+
+    if name in {"click_on_screen", "click_ui_element", "click_website_text"}:
+        ui_label = str(
+            arguments.get("target")
+            or arguments.get("description")
+            or arguments.get("text")
+            or ""
+        ).strip()
+        if DESTRUCTIVE_UI_PATTERN.search(ui_label):
+            return SafetyDecision(
+                True,
+                f"Clicking '{ui_label}' may permanently delete or remove content.",
+                "high",
+            )
+        return SafetyDecision(False, "", "low")
+
+    if name == "press_key_action":
+        key_val = str(arguments.get("key", "")).strip().lower().replace(" ", "")
+        if key_val in DESTRUCTIVE_KEY_ACTIONS:
+            return SafetyDecision(True, f"Pressing '{key_val}' may delete selected items.", "high")
         return SafetyDecision(False, "", "low")
 
     if name not in KNOWN_SAFE_TOOLS:

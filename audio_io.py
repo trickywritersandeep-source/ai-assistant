@@ -287,8 +287,8 @@ class AudioIO:
             mono = mono * self.echo_duck_factor
 
         rms_raw = float(np.sqrt(np.mean(np.square(mono))))
-        # Normalize against practical speech RMS (~6500 out of 32768) for HUD meter
-        rms_norm = max(0.0, min(1.0, rms_raw / 6500.0))
+        # Normalize against practical speech RMS (~4500 out of 32768) for HUD meter
+        rms_norm = max(0.0, min(1.0, rms_raw / 4500.0))
 
         # Hard-gate ultra-low residual signal during Echo Guard
         if self.echo_guard_enabled and self.is_speaking and rms_raw < 320.0:

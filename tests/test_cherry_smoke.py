@@ -188,13 +188,7 @@ def test_audio_echo_guard_and_virtual_filter() -> None:
     assert len(pcm_ducked) == loud_samples.nbytes
 
 
-def test_config_passcode_warning_and_asyncio_shutdown(tmp_path: Path) -> None:
-    cfg = config.CherryConfig(data_dir=tmp_path, require_passcode=True, passcode="0000")
-    assert cfg.is_passcode_insecure()
-
-    cfg_strong = config.CherryConfig(data_dir=tmp_path, require_passcode=True, passcode="948271")
-    assert not cfg_strong.is_passcode_insecure()
-
+def test_asyncio_loop_shutdown() -> None:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
@@ -206,17 +200,18 @@ def test_config_passcode_warning_and_asyncio_shutdown(tmp_path: Path) -> None:
     assert loop.is_closed()
 
 
-def test_nvidia_nim_reasoning_fallback(tmp_path: Path) -> None:
+def test_nvidia_nim_primary_and_gemini_fallback(tmp_path: Path) -> None:
     cfg = config.CherryConfig(
         data_dir=tmp_path,
-        gemini_api_key="",
+        primary_provider="nvidia_nim",
+        gemini_api_key="test-gemini-key",
         nvidia_nim_api_key="test-nim-key",
-        nvidia_nim_model="minimax-m3.1-flash",
+        nvidia_nim_model="minimaxai/minimax-m3.1-flash",
     )
     runtime = main.CherryRuntime(cfg, use_hud=False)
 
     fake_body = json.dumps(
-        {"choices": [{"message": {"content": "Hello from minimax-m3.1-flash"}}]}
+        {"choices": [{"message": {"content": "<think>plan</think>Hello from minimaxai/minimax-m3.1-flash"}}]}
     ).encode("utf-8")
 
     class FakeResp:
@@ -229,14 +224,70 @@ def test_nvidia_nim_reasoning_fallback(tmp_path: Path) -> None:
         def read(self) -> bytes:
             return fake_body
 
-    with mock.patch.object(main.urllib.request, "urlopen", return_value=FakeResp()) as mock_open:
+    # Primary NIM is tried FIRST even when gemini_api_key is configured
+    with (
+        mock.patch.object(main.urllib.request, "urlopen", return_value=FakeResp()) as mock_open,
+        mock.patch.object(runtime, "_query_gemini_reasoning", return_value="Gemini fallback reply") as mock_gem,
+    ):
         reply = runtime.reasoning_fallback("Say hi")
 
-    assert reply == "Hello from minimax-m3.1-flash"
+    assert reply == "Hello from minimaxai/minimax-m3.1-flash"
+    mock_gem.assert_not_called()
     req_sent = mock_open.call_args[0][0]
     sent_payload = json.loads(req_sent.data.decode("utf-8"))
-    assert sent_payload["model"] == "minimax-m3.1-flash"
+    assert sent_payload["model"] == "minimaxai/minimax-m3.1-flash"
     assert req_sent.headers["Authorization"] == "Bearer test-nim-key"
+
+    # When primary NIM fails/times out, Gemini fallback is invoked
+    with (
+        mock.patch.object(main.urllib.request, "urlopen", side_effect=TimeoutError("NIM timed out")),
+        mock.patch.object(runtime, "_query_gemini_reasoning", return_value="Gemini fallback reply") as mock_gem,
+    ):
+        fallback_reply = runtime.reasoning_fallback("Say hi")
+
+    assert fallback_reply == "Gemini fallback reply"
+    mock_gem.assert_called_once_with("Say hi")
+
+
+def test_nvidia_nim_tool_calling_and_schema_conversion(tmp_path: Path) -> None:
+    openai_tools = main.convert_tools_to_openai(tools.TOOL_DECLARATIONS)
+    assert any(t["function"]["name"] == "open_app" for t in openai_tools)
+    open_app_schema = next(t["function"]["parameters"] for t in openai_tools if t["function"]["name"] == "open_app")
+    assert open_app_schema["type"] == "object"
+    assert open_app_schema["properties"]["name"]["type"] == "string"
+
+    cfg = config.CherryConfig(
+        data_dir=tmp_path,
+        primary_provider="nvidia_nim",
+        nvidia_nim_api_key="test-nim-key",
+        nvidia_nim_model="minimaxai/minimax-m3.1-flash",
+    )
+    runtime = main.CherryRuntime(cfg, use_hud=False)
+
+    hop1 = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_current_time", "arguments": "{}"},
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    hop2 = {"choices": [{"message": {"role": "assistant", "content": "Checked the clock for you."}}]}
+
+    with mock.patch.object(runtime, "_post_nvidia_nim_payload", side_effect=[hop1, hop2]) as mock_post:
+        reply = runtime._query_nvidia_nim_chat([{"role": "user", "content": "What time is it?"}], use_tools=True)
+
+    assert reply == "Checked the clock for you."
+    assert mock_post.call_count == 2
 
 
 def test_global_hotkey_parsing_and_actions(tmp_path: Path) -> None:
@@ -245,12 +296,231 @@ def test_global_hotkey_parsing_and_actions(tmp_path: Path) -> None:
     expected_mods = main.MOD_NOREPEAT | main.MOD_CONTROL | main.MOD_ALT
     assert parsed_plus == (expected_mods, ord("S"))
     assert parsed_comma == (expected_mods, ord("S"))
+    assert main.parse_hotkey("ctrl + alt + shift + q") == (expected_mods | main.MOD_SHIFT, ord("Q"))
     assert main.parse_hotkey("invalid") is None
 
-    cfg = config.CherryConfig(data_dir=tmp_path, hotkey="ctrl+alt+s", hotkey_action="sleep")
+    cfg = config.CherryConfig(
+        data_dir=tmp_path,
+        hotkey="ctrl+alt+s",
+        hotkey_action="sleep",
+        wake_hotkey="ctrl+alt+shift+q",
+    )
     runtime = main.CherryRuntime(cfg, use_hud=False)
+    assert not runtime.sleeping
+    runtime._on_hotkey_triggered()
+    assert runtime.sleeping
+    runtime.wake_up()
     assert not runtime.sleeping
     runtime._on_hotkey_triggered()
     assert runtime.sleeping
     runtime._on_hotkey_triggered()
     assert not runtime.sleeping
+
+
+def test_youtube_direct_playback_and_webapp_fallback(tmp_path: Path) -> None:
+    store = storage.CherryStorage(tmp_path)
+    store.save_app_index({"Notepad": r"C:\Windows\System32\notepad.exe"})
+    dispatcher = tools.ToolDispatcher(store)
+
+    # 1. open_app("YouTube") falls back to opening https://www.youtube.com
+    with mock.patch.object(tools.webbrowser, "open", return_value=True) as mock_browser:
+        res_app = dispatcher.execute("open_app", {"name": "YouTube"})
+    assert res_app["status"] == "ok"
+    assert res_app["url"] == "https://www.youtube.com"
+    mock_browser.assert_called_once_with("https://www.youtube.com", new=2)
+
+    # 2. play_youtube resolves top videoRenderer videoId and opens watch?v=...&autoplay=1
+    fake_yt_html = b'<html>"videoRenderer":{"videoId":"dQw4w9WgXcQ"}</html>'
+
+    class FakeYTResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self) -> bytes:
+            return fake_yt_html
+
+    with (
+        mock.patch.object(tools.urllib.request, "urlopen", return_value=FakeYTResp()),
+        mock.patch.object(tools.webbrowser, "open", return_value=True) as mock_browser,
+    ):
+        res_yt = dispatcher.execute("play_youtube", {"query": "Hoyna Hoyna song"})
+
+    assert res_yt["status"] == "ok"
+    assert res_yt["url"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"
+    mock_browser.assert_called_once_with("https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1", new=2)
+
+    # 3. Fallback to search results URL if videoId lookup fails
+    with (
+        mock.patch.object(tools.urllib.request, "urlopen", side_effect=OSError("offline")),
+        mock.patch.object(tools.webbrowser, "open", return_value=True) as mock_browser,
+    ):
+        res_fb = dispatcher.execute("play_youtube", {"query": "lofi beats"})
+
+    assert res_fb["status"] == "ok"
+    assert res_fb["url"] == "https://www.youtube.com/results?search_query=lofi+beats"
+
+
+def test_admin_memory_screen_access_and_tab_minimize(tmp_path: Path) -> None:
+    store = storage.CherryStorage(tmp_path)
+    store.update_memory(user_name="Sandeep", admin_name="Sandeep")
+    cfg = config.CherryConfig(data_dir=tmp_path, screen_vision=True)
+
+    prompt = main.build_system_instruction(cfg, store)
+    assert "Sandeep" in prompt
+
+    runtime = main.CherryRuntime(cfg, use_hud=False)
+    assert runtime.vision_enabled is True
+
+    # toggle_screen_vision updates runtime state cleanly
+    res_off = runtime.dispatcher.execute("toggle_screen_vision", {"enabled": False})
+    assert res_off["status"] == "ok"
+    assert runtime.vision_enabled is False
+
+    res_on = runtime.dispatcher.execute("toggle_screen_vision", {"enabled": True})
+    assert res_on["status"] == "ok"
+    assert runtime.vision_enabled is True
+
+    # inspect_screen captures current screen frame
+    with mock.patch.object(runtime.vision, "capture_now", return_value=b"fakejpeg"):
+        with mock.patch.object(runtime, "inspect_screen_now", wraps=runtime.inspect_screen_now):
+            # Disable Gemini network call inside test
+            runtime.cfg.gemini_api_key = ""
+            res_scr = runtime.dispatcher.execute("inspect_screen", {"question": "What is open?"})
+    assert res_scr["status"] == "ok"
+    assert res_scr["bytes"] == len(b"fakejpeg")
+
+    # minimize/maximize active window, app, and browser tab delegation
+    assert not safety.requires_confirmation("maximize_app", {"name": "Chrome"})
+    assert not safety.requires_confirmation("maximize_active_window", {})
+
+    with mock.patch.object(
+        runtime.dispatcher,
+        "_set_active_window_state",
+        side_effect=lambda sw_cmd, verb: {"status": "ok", "message": f"{verb} active window.", "cmd": sw_cmd},
+    ) as mock_active_state:
+        r1 = runtime.dispatcher.execute("minimize_app", {"name": "this tab"})
+        r2 = runtime.dispatcher.execute("control_browser_tab", {"action": "minimize"})
+        r3 = runtime.dispatcher.execute("maximize_app", {"name": "this window"})
+        r4 = runtime.dispatcher.execute("control_browser_tab", {"action": "maximize"})
+        r5 = runtime.dispatcher.execute("maximize_active_window", {})
+    assert r1["cmd"] == tools.SW_MINIMIZE and r2["cmd"] == tools.SW_MINIMIZE
+    assert r3["cmd"] == tools.SW_MAXIMIZE and r4["cmd"] == tools.SW_MAXIMIZE and r5["cmd"] == tools.SW_MAXIMIZE
+    assert mock_active_state.call_count == 5
+
+    # maximize_app("Chrome") matches visible window and sends SW_MAXIMIZE
+    with (
+        mock.patch.object(tools, "_enumerate_windows", return_value=[(101, "Google Chrome", 999)]),
+        mock.patch.object(tools._user32, "ShowWindow") as mock_show,
+    ):
+        r_max = runtime.dispatcher.execute("maximize_app", {"name": "Chrome"})
+    assert r_max["status"] == "ok"
+    mock_show.assert_called_once_with(101, tools.SW_MAXIMIZE)
+
+    # control_browser_tab sends expected keyboard shortcuts
+    with mock.patch.object(tools, "_press_combo") as mock_combo:
+        assert runtime.dispatcher.execute("control_browser_tab", {"action": "new_tab"})["status"] == "ok"
+        assert runtime.dispatcher.execute("control_browser_tab", {"action": "next_tab"})["status"] == "ok"
+        assert runtime.dispatcher.execute("control_browser_tab", {"action": "prev_tab"})["status"] == "ok"
+        assert runtime.dispatcher.execute("control_browser_tab", {"action": "close_tab"})["status"] == "ok"
+    assert mock_combo.call_count == 4
+
+
+def test_self_shutdown_feature(tmp_path: Path) -> None:
+    # Self-shutdown is safe (no confirmation), whereas OS shutdown still requires confirmation
+    assert not safety.requires_confirmation("shutdown_cherry", {})
+    assert safety.requires_confirmation("shutdown", {})
+
+    assert main.CherryRuntime.is_self_shutdown_phrase("Hey Cherry, shutdown yourself")
+    assert main.CherryRuntime.is_self_shutdown_phrase("close yourself now")
+    assert main.CherryRuntime.is_self_shutdown_phrase("exit cherry")
+    assert not main.CherryRuntime.is_self_shutdown_phrase("open youtube")
+
+    cfg = config.CherryConfig(data_dir=tmp_path)
+    with mock.patch.object(main.CherryRuntime, "request_self_shutdown") as mock_self_shutdown:
+        runtime = main.CherryRuntime(cfg, use_hud=False)
+        res = runtime.dispatcher.execute("shutdown_cherry", {})
+    assert res["status"] == "ok"
+    assert "Shutting down Cherry" in res["message"]
+    mock_self_shutdown.assert_called_once()
+
+    # Verify request_self_shutdown(delay_sec=0) triggers request_shutdown cleanly
+    runtime2 = main.CherryRuntime(cfg, use_hud=False)
+    assert not runtime2._stop_event.is_set()
+    runtime2.request_self_shutdown(delay_sec=0)
+    assert runtime2._stop_event.is_set()
+
+
+def test_wake_or_start_behavior(tmp_path: Path) -> None:
+    import toggle_cherry
+
+    with (
+        mock.patch.object(toggle_cherry, "DATA_DIR", tmp_path),
+        mock.patch.object(toggle_cherry, "_read_pid", return_value=12345),
+        mock.patch.object(toggle_cherry, "_is_cherry_pid_running", return_value=True),
+    ):
+        rc = toggle_cherry.wake_or_start()
+        assert rc == 0
+        assert (tmp_path / "wake.flag").exists()
+
+    with (
+        mock.patch.object(toggle_cherry, "_read_pid", return_value=None),
+        mock.patch.object(toggle_cherry, "_start_cherry_process", return_value=0) as mock_start,
+    ):
+        rc2 = toggle_cherry.wake_or_start()
+        assert rc2 == 0
+        mock_start.assert_called_once()
+
+
+def test_universal_screen_click_file_manager_and_navigation(tmp_path: Path) -> None:
+    for tool_name in ("click_on_screen", "scroll_screen", "press_key_action", "open_folder"):
+        assert not safety.requires_confirmation(tool_name, {})
+
+    store = storage.CherryStorage(tmp_path)
+    store.save_app_index({"Blip": r"C:\Apps\Blip.exe"})
+    mock_locator = mock.Mock(return_value=(640, 360))
+    dispatcher = tools.ToolDispatcher(store, screen_locator=mock_locator)
+
+    # 1. open_app("Recycle Bin") resolves to shell:RecycleBinFolder instead of fuzzy-matching 'Blip'
+    with mock.patch.object(tools.subprocess, "Popen") as mock_popen:
+        res_rb = dispatcher.execute("open_app", {"name": "Recycle Bin"})
+    assert res_rb["status"] == "ok"
+    assert res_rb["target"] == "shell:RecycleBinFolder"
+    mock_popen.assert_called_once()
+
+    # 2. click_on_screen Stage 1: UIA hit performs double_click on folder/file
+    with (
+        mock.patch.object(tools, "_find_uia_element_center", return_value=(320, 240, "Downloads")),
+        mock.patch.object(tools, "_click_at_pixel") as mock_click,
+    ):
+        res_uia = dispatcher.execute("click_on_screen", {"target": "Downloads", "click_type": "double_click"})
+    assert res_uia["status"] == "ok"
+    assert res_uia["method"] == "uia"
+    mock_click.assert_called_once_with(320, 240, click_type="double_click")
+
+    # 3. click_on_screen Stage 2: Vision fallback when UIA returns None
+    with (
+        mock.patch.object(tools, "_find_uia_element_center", return_value=None),
+        mock.patch.object(tools, "_click_at_pixel") as mock_click,
+    ):
+        res_vis = dispatcher.execute("click_on_screen", {"target": "Sign in button", "click_type": "right_click"})
+    assert res_vis["status"] == "ok"
+    assert res_vis["method"] == "vision"
+    mock_locator.assert_called_once_with("Sign in button")
+    mock_click.assert_called_once_with(640, 360, click_type="right_click")
+
+    # 4. scroll_screen and safe allowlisted press_key_action
+    with mock.patch.object(tools, "_scroll_at_screen") as mock_scroll:
+        res_scr = dispatcher.execute("scroll_screen", {"direction": "down", "amount": 5})
+    assert res_scr["status"] == "ok"
+    mock_scroll.assert_called_once_with("down", 5)
+
+    with mock.patch.object(tools, "_press_combo") as mock_combo:
+        res_key = dispatcher.execute("press_key_action", {"key": "alt+up"})
+    assert res_key["status"] == "ok"
+    mock_combo.assert_called_once_with(tools.VK_MENU, tools.VK_UP)
+
+    res_bad_key = dispatcher.execute("press_key_action", {"key": "delete"})
+    assert res_bad_key["status"] == "error"

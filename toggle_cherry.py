@@ -148,19 +148,44 @@ def _remove_pid() -> None:
         pass
 
 
-def toggle() -> int:
-    """Toggle Cherry on or off using data/cherry.pid."""
-    existing_pid = _read_pid()
-    if existing_pid is not None and _is_cherry_pid_running(existing_pid):
-        stopped = _stop_pid(existing_pid)
-        _remove_pid()
-        if stopped:
-            print(f"Cherry stopped (PID {existing_pid}).")
-            return 0
-        print(f"Failed to stop Cherry (PID {existing_pid}).", file=sys.stderr)
-        return 1
+def ensure_wake_listener() -> None:
+    """Ensure the lightweight background wake-hotkey listener is running."""
+    wake_script = BASE_DIR / "wake_listener.py"
+    wake_pid_file = DATA_DIR / "wake_listener.pid"
+    if not wake_script.exists():
+        return
+    if wake_pid_file.exists():
+        try:
+            pid = int(wake_pid_file.read_text(encoding="utf-8").strip())
+            import psutil  # type: ignore
 
-    # Stale or absent PID -> start Cherry in background
+            if psutil.pid_exists(pid):
+                proc = psutil.Process(pid)
+                if proc.is_running() and "wake_listener" in " ".join(proc.cmdline()).lower():
+                    return
+        except Exception:
+            pass
+
+    python_exe = _resolve_python_executable(windowless=True)
+    creation_flags = 0
+    if sys.platform == "win32":
+        creation_flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    subprocess.Popen(
+        [str(python_exe), str(wake_script)],
+        cwd=str(BASE_DIR),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creation_flags,
+        close_fds=True,
+    )
+
+
+def _start_cherry_process() -> int:
+    ensure_wake_listener()
     _remove_pid()
     python_exe = _resolve_python_executable(windowless=True)
     creation_flags = 0
@@ -188,37 +213,82 @@ def toggle() -> int:
     return 0
 
 
-def install_start_menu_shortcut(hotkey: str = "Ctrl+Alt+S") -> int:
-    """Create a Windows Start Menu shortcut for Start_Stop_Cherry.bat with a global hotkey."""
+def wake_or_start() -> int:
+    """Wake an already-running Cherry instance, or start Cherry if not running."""
+    existing_pid = _read_pid()
+    if existing_pid is not None and _is_cherry_pid_running(existing_pid):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        wake_flag = DATA_DIR / "wake.flag"
+        wake_flag.write_text("wake", encoding="utf-8")
+        print(f"Signalled Cherry (PID {existing_pid}) to wake up.")
+        return 0
+    return _start_cherry_process()
+
+
+def toggle() -> int:
+    """Toggle Cherry on or off using data/cherry.pid."""
+    existing_pid = _read_pid()
+    if existing_pid is not None and _is_cherry_pid_running(existing_pid):
+        stopped = _stop_pid(existing_pid)
+        _remove_pid()
+        if stopped:
+            print(f"Cherry stopped (PID {existing_pid}).")
+            return 0
+        print(f"Failed to stop Cherry (PID {existing_pid}).", file=sys.stderr)
+        return 1
+
+    # Stale or absent PID -> start Cherry in background
+    return _start_cherry_process()
+
+
+def install_start_menu_shortcut(
+    hotkey: str = "Ctrl+Alt+S",
+    *,
+    wake_only: bool = False,
+) -> int:
+    """Create a Windows Start Menu shortcut for Cherry with a global hotkey."""
     if sys.platform != "win32":
         print("Windows shortcuts are only supported on win32.", file=sys.stderr)
         return 1
     start_menu = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
     start_menu.mkdir(parents=True, exist_ok=True)
-    lnk_path = start_menu / "Cherry.lnk"
-    bat_path = BASE_DIR / "Start_Stop_Cherry.bat"
+
+    if wake_only:
+        lnk_path = start_menu / "Cherry Wake.lnk"
+        target_path = str(_resolve_python_executable(windowless=True))
+        arguments = f'"{Path(__file__).resolve()}" --wake'
+        description = "Wake or Start Cherry Voice AI Assistant"
+    else:
+        lnk_path = start_menu / "Cherry.lnk"
+        target_path = str(BASE_DIR / "Start_Stop_Cherry.bat")
+        arguments = ""
+        description = "Start or Stop Cherry Voice AI Assistant"
 
     try:
         import win32com.client  # type: ignore
 
         shell = win32com.client.Dispatch("WScript.Shell")
         shortcut = shell.CreateShortcut(str(lnk_path))
-        shortcut.TargetPath = str(bat_path)
+        shortcut.TargetPath = target_path
+        if arguments:
+            shortcut.Arguments = arguments
         shortcut.WorkingDirectory = str(BASE_DIR)
         shortcut.Hotkey = hotkey
         shortcut.WindowStyle = 7  # Minimized
-        shortcut.Description = "Start or Stop Cherry Voice AI Assistant"
+        shortcut.Description = description
         shortcut.Save()
     except ImportError:
         # PowerShell WScript.Shell fallback when pywin32 is not installed
+        args_line = f"$sc.Arguments = '{arguments}'; " if arguments else ""
         ps_script = (
             "$ws = New-Object -ComObject WScript.Shell; "
             f"$sc = $ws.CreateShortcut('{str(lnk_path)}'); "
-            f"$sc.TargetPath = '{str(bat_path)}'; "
+            f"$sc.TargetPath = '{target_path}'; "
+            f"{args_line}"
             f"$sc.WorkingDirectory = '{str(BASE_DIR)}'; "
             f"$sc.Hotkey = '{hotkey}'; "
             "$sc.WindowStyle = 7; "
-            "$sc.Description = 'Start or Stop Cherry Voice AI Assistant'; "
+            f"$sc.Description = '{description}'; "
             "$sc.Save()"
         )
         proc = subprocess.run(
@@ -239,15 +309,31 @@ def install_start_menu_shortcut(hotkey: str = "Ctrl+Alt+S") -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Single-instance Cherry launcher/stopper.")
     parser.add_argument(
+        "--wake",
+        action="store_true",
+        help="Wake Cherry if already running, or start Cherry if not running.",
+    )
+    parser.add_argument(
         "--install-shortcut",
         nargs="?",
         const="Ctrl+Alt+S",
         metavar="HOTKEY",
         help="Install a Start Menu shortcut for Start_Stop_Cherry.bat (default hotkey: Ctrl+Alt+S).",
     )
+    parser.add_argument(
+        "--install-wake-shortcut",
+        nargs="?",
+        const="Ctrl+Alt+Shift+Q",
+        metavar="HOTKEY",
+        help="Install a Start Menu wakeup shortcut (default hotkey: Ctrl+Alt+Shift+Q).",
+    )
     args = parser.parse_args(argv)
     if args.install_shortcut:
-        return install_start_menu_shortcut(args.install_shortcut)
+        return install_start_menu_shortcut(args.install_shortcut, wake_only=False)
+    if args.install_wake_shortcut:
+        return install_start_menu_shortcut(args.install_wake_shortcut, wake_only=True)
+    if args.wake:
+        return wake_or_start()
     return toggle()
 
 

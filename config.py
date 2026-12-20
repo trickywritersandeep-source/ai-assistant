@@ -12,8 +12,6 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
 
-DEFAULT_INSECURE_PASSCODES = frozenset({"", "0000", "1234", "1111", "password", "cherry"})
-
 _DPI_INITIALIZED = False
 
 
@@ -86,6 +84,15 @@ def enable_dpi_awareness() -> None:
         pass
 
 
+def _normalize_nim_model(model_name: str) -> str:
+    raw = (model_name or "").strip()
+    if not raw:
+        return "minimaxai/minimax-m3.1-flash"
+    if raw.lower() == "minimax-m3.1-flash":
+        return "minimaxai/minimax-m3.1-flash"
+    return raw
+
+
 @dataclass(slots=True)
 class CherryConfig:
     """Central runtime configuration for Cherry."""
@@ -99,23 +106,21 @@ class CherryConfig:
     log_file: Path = field(default_factory=lambda: BASE_DIR / "cherry.log")
 
     # API & Models
+    primary_provider: str = "nvidia_nim"
     gemini_api_key: str = ""
     gemini_live_model: str = "gemini-4-live"
     gemini_live_fallback_model: str = "gemini-3.8-live"
     gemini_reasoning_model: str = "gemini-3.8-flash"
     nvidia_nim_api_key: str = ""
-    nvidia_nim_model: str = "minimax-m3.1-flash"
+    nvidia_nim_model: str = "minimaxai/minimax-m3.1-flash"
     nvidia_nim_base_url: str = "https://integrate.api.nvidia.com/v1"
+    nvidia_nim_timeout_sec: float = 15.0
     groq_api_key: str = ""
 
     # Persona & Wake/Sleep
     voice_name: str = "Aoede"
     wake_word: str = "cherry"
     sleep_phrase: str = "sleep now"
-
-    # Security
-    require_passcode: bool = False
-    passcode: str = "0000"
 
     # Audio
     mic_sample_rate: int = 16000
@@ -127,7 +132,7 @@ class CherryConfig:
     echo_duck_factor: float = 0.12
 
     # Screen Vision
-    screen_vision: bool = False
+    screen_vision: bool = True
     vision_interval_sec: float = 1.5
     vision_diff_threshold: float = 0.04
 
@@ -135,16 +140,13 @@ class CherryConfig:
     hud_enabled: bool = True
     hotkey: str = "ctrl+alt+s"
     hotkey_action: str = "sleep"
+    wake_hotkey: str = "ctrl+alt+shift+q"
     log_level: str = "INFO"
 
     def ensure_directories(self) -> None:
         """Create required data directories if they do not exist."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.chat_logs_dir.mkdir(parents=True, exist_ok=True)
-
-    def is_passcode_insecure(self) -> bool:
-        """Return True if passcode lock is enabled with a weak or default passcode."""
-        return self.require_passcode and self.passcode.strip().lower() in DEFAULT_INSECURE_PASSCODES
 
     @classmethod
     def from_env(cls, env_path: Path | None = None) -> "CherryConfig":
@@ -159,6 +161,9 @@ class CherryConfig:
             app_index_file=data_dir / "app_index.json",
             pid_file=data_dir / "cherry.pid",
             log_file=BASE_DIR / "cherry.log",
+            primary_provider=(
+                os.getenv("CHERRY_PRIMARY_PROVIDER", "nvidia_nim").strip().lower() or "nvidia_nim"
+            ),
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
             gemini_live_model=os.getenv("GEMINI_LIVE_MODEL", "gemini-4-live").strip() or "gemini-4-live",
             gemini_live_fallback_model=(
@@ -168,29 +173,29 @@ class CherryConfig:
                 os.getenv("GEMINI_REASONING_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
             ),
             nvidia_nim_api_key=os.getenv("NVIDIA_NIM_API_KEY", "").strip(),
-            nvidia_nim_model=(
-                os.getenv("NVIDIA_NIM_MODEL", "minimax-m3.1-flash").strip() or "minimax-m3.1-flash"
+            nvidia_nim_model=_normalize_nim_model(
+                os.getenv("NVIDIA_NIM_MODEL", "minimaxai/minimax-m3.1-flash")
             ),
             nvidia_nim_base_url=(
                 os.getenv("NVIDIA_NIM_BASE_URL", "https://integrate.api.nvidia.com/v1").strip().rstrip("/")
                 or "https://integrate.api.nvidia.com/v1"
             ),
+            nvidia_nim_timeout_sec=max(3.0, _env_float("NVIDIA_NIM_TIMEOUT_SEC", 15.0)),
             groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
             voice_name=os.getenv("CHERRY_VOICE_NAME", "Aoede").strip() or "Aoede",
             wake_word=os.getenv("CHERRY_WAKE_WORD", "cherry").strip().lower() or "cherry",
             sleep_phrase=os.getenv("CHERRY_SLEEP_PHRASE", "sleep now").strip().lower() or "sleep now",
-            require_passcode=_env_bool("CHERRY_REQUIRE_PASSCODE", False),
-            passcode=os.getenv("CHERRY_PASSCODE", "0000").strip(),
             mic_device=os.getenv("CHERRY_MIC_DEVICE", "").strip(),
             speaker_device=os.getenv("CHERRY_SPEAKER_DEVICE", "").strip(),
             echo_guard=_env_bool("CHERRY_ECHO_GUARD", True),
             echo_duck_factor=max(0.0, min(1.0, _env_float("CHERRY_ECHO_DUCK_FACTOR", 0.12))),
-            screen_vision=_env_bool("CHERRY_SCREEN_VISION", False),
+            screen_vision=_env_bool("CHERRY_SCREEN_VISION", True),
             vision_interval_sec=max(0.3, _env_float("CHERRY_VISION_INTERVAL_SEC", 1.5)),
             vision_diff_threshold=max(0.005, min(1.0, _env_float("CHERRY_VISION_DIFF_THRESHOLD", 0.04))),
             hud_enabled=_env_bool("CHERRY_HUD_ENABLED", True),
             hotkey=os.getenv("CHERRY_HOTKEY", "ctrl+alt+s").strip().lower(),
             hotkey_action=os.getenv("CHERRY_HOTKEY_ACTION", "sleep").strip().lower() or "sleep",
+            wake_hotkey=os.getenv("CHERRY_WAKE_HOTKEY", "ctrl+alt+shift+q").strip().lower(),
             log_level=os.getenv("CHERRY_LOG_LEVEL", "INFO").strip().upper() or "INFO",
         )
         cfg.ensure_directories()

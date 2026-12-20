@@ -14,6 +14,7 @@ VALID_ROLES = frozenset({"user", "cherry", "tool"})
 
 DEFAULT_MEMORY: dict[str, Any] = {
     "user_name": "",
+    "admin_name": "",
     "preferred_voice": "Aoede",
     "preferred_languages": ["en", "tenglish"],
     "learned_app_paths": {},

@@ -36,8 +36,7 @@ Cherry is a lightweight, voice-first Windows 10/11 desktop assistant powered by 
    Copy-Item .env.example .env
    notepad .env
    ```
-   Set `GEMINI_API_KEY` to your Google Gemini API key.
-   If you enable `CHERRY_REQUIRE_PASSCODE=true`, change `CHERRY_PASSCODE` from the default `0000`.
+   Set `GEMINI_API_KEY` (and/or `NVIDIA_NIM_API_KEY`) in `.env`.
 
 ---
 
@@ -57,13 +56,13 @@ Cherry is a lightweight, voice-first Windows 10/11 desktop assistant powered by 
   Double-click `Start_Stop_Cherry.bat` (or run `python toggle_cherry.py`).
   Uses `data/cherry.pid` so toggling stops only Cherry's process and never touches unrelated Python processes.
 
-- **Global Keyboard Shortcut (`Ctrl+Alt+S`):**
+- **Global Keyboard Shortcuts (`Ctrl+Alt+S` & `Ctrl+Alt+Shift+Q`):**
   - While Cherry is running, press **`Ctrl+Alt+S`** anywhere on Windows to toggle **Sleep / Wake** (configurable via `CHERRY_HOTKEY` and `CHERRY_HOTKEY_ACTION=sleep|mute|stop` in `.env`).
-  - Optional: to launch or stop Cherry from anywhere via a Windows Start Menu shortcut, run:
+  - Press **`Ctrl+Alt+Shift+Q`** anytime to **wake Cherry up** (even when she is sleeping or shut down, via `wake_listener.py` / `CHERRY_WAKE_HOTKEY=ctrl+alt+shift+q`).
+  - Optional: to start the wakeup listener automatically on Windows login, add a shortcut to `wake_listener.py` in `shell:startup`, or run:
     ```powershell
-    python toggle_cherry.py --install-shortcut "Ctrl+Alt+C"
+    python toggle_cherry.py --install-wake-shortcut "Ctrl+Alt+Shift+Q"
     ```
-    (Or pass `"Ctrl+Alt+S"` if you prefer `Ctrl+Alt+S` to start/stop Cherry instead—set `CHERRY_HOTKEY=` empty in `.env` if using the Start Menu shortcut with the same combo.)
 
 - **Run smoke tests:**
   ```powershell

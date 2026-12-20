@@ -5,15 +5,17 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app_indexer import AppIndexer
 from config import enable_dpi_awareness
@@ -23,11 +25,32 @@ from storage import CherryStorage
 logger = logging.getLogger(__name__)
 
 # Win32 Virtual-Key & Input constants
-VK_CONTROL = 0x11
+VK_BACK = 0x08
+VK_TAB = 0x09
 VK_RETURN = 0x0D
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12  # Alt
 VK_ESCAPE = 0x1B
-VK_V = 0x56
+VK_SPACE = 0x20
+VK_PRIOR = 0x21  # Page Up
+VK_NEXT = 0x22   # Page Down
+VK_END = 0x23
+VK_HOME = 0x24
+VK_LEFT = 0x25
+VK_UP = 0x26
+VK_RIGHT = 0x27
+VK_DOWN = 0x28
+VK_A = 0x41
+VK_C = 0x43
 VK_F = 0x46
+VK_L = 0x4C
+VK_T = 0x54
+VK_V = 0x56
+VK_W = 0x57
+VK_Z = 0x5A
+VK_F2 = 0x71
+VK_F5 = 0x74
 VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_STOP = 0xB2
@@ -38,10 +61,44 @@ INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+SW_MAXIMIZE = 3
 SW_MINIMIZE = 6
+SW_RESTORE = 9
 WM_CLOSE = 0x0010
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
+
+SAFE_KEY_ACTIONS: dict[str, tuple[int, ...]] = {
+    "enter": (VK_RETURN,),
+    "escape": (VK_ESCAPE,),
+    "esc": (VK_ESCAPE,),
+    "tab": (VK_TAB,),
+    "space": (VK_SPACE,),
+    "backspace": (VK_BACK,),
+    "up": (VK_UP,),
+    "down": (VK_DOWN,),
+    "left": (VK_LEFT,),
+    "right": (VK_RIGHT,),
+    "home": (VK_HOME,),
+    "end": (VK_END,),
+    "page_up": (VK_PRIOR,),
+    "page_down": (VK_NEXT,),
+    "alt+up": (VK_MENU, VK_UP),
+    "alt+left": (VK_MENU, VK_LEFT),
+    "alt+right": (VK_MENU, VK_RIGHT),
+    "ctrl+l": (VK_CONTROL, VK_L),
+    "ctrl+f": (VK_CONTROL, VK_F),
+    "ctrl+a": (VK_CONTROL, VK_A),
+    "ctrl+c": (VK_CONTROL, VK_C),
+    "ctrl+v": (VK_CONTROL, VK_V),
+    "ctrl+z": (VK_CONTROL, VK_Z),
+    "f2": (VK_F2,),
+    "f5": (VK_F5,),
+}
 
 
 # ----------------------------------------------------------------------
@@ -229,22 +286,161 @@ def _press_combo(*vks: int) -> None:
         time.sleep(0.015)
 
 
-def _click_at_pixel(x: int, y: int) -> None:
+def _click_at_pixel(x: int, y: int, click_type: str = "click") -> None:
     if sys.platform != "win32":
         return
+    ctype = (click_type or "click").strip().lower()
     _user32.SetCursorPos(x, y)
     time.sleep(0.03)
-    down = INPUT(
+
+    if ctype == "right_click":
+        down_flag, up_flag = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+        repeats = 1
+    elif ctype == "double_click":
+        down_flag, up_flag = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+        repeats = 2
+    else:
+        down_flag, up_flag = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+        repeats = 1
+
+    for idx in range(repeats):
+        down = INPUT(
+            type=INPUT_MOUSE,
+            union=_INPUT_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0)),
+        )
+        up = INPUT(
+            type=INPUT_MOUSE,
+            union=_INPUT_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)),
+        )
+        _user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT))
+        time.sleep(0.02)
+        _user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT))
+        if idx + 1 < repeats:
+            time.sleep(0.05)
+
+
+def _scroll_at_screen(direction: str = "down", amount: int = 3) -> None:
+    if sys.platform != "win32":
+        return
+    dir_low = (direction or "down").strip().lower()
+    steps = max(1, min(20, int(amount)))
+    delta = steps * 120
+    if dir_low in {"down", "left"}:
+        delta = -delta
+    flag = MOUSEEVENTF_HWHEEL if dir_low in {"left", "right"} else MOUSEEVENTF_WHEEL
+    inp = INPUT(
         type=INPUT_MOUSE,
-        union=_INPUT_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTDOWN, time=0, dwExtraInfo=0)),
+        union=_INPUT_UNION(
+            mi=MOUSEINPUT(
+                dx=0,
+                dy=0,
+                mouseData=ctypes.c_ulong(delta & 0xFFFFFFFF).value,
+                dwFlags=flag,
+                time=0,
+                dwExtraInfo=0,
+            )
+        ),
     )
-    up = INPUT(
-        type=INPUT_MOUSE,
-        union=_INPUT_UNION(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTUP, time=0, dwExtraInfo=0)),
-    )
-    _user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT))
-    time.sleep(0.02)
-    _user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT))
+    _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+def _score_uia_name(target: str, candidate: str) -> float:
+    t = target.strip().lower()
+    c = candidate.strip().lower()
+    if not t or not c:
+        return 0.0
+    if t == c:
+        return 100.0
+    if t in c:
+        return 90.0 + min(8.0, len(t) / max(1.0, len(c)) * 8.0)
+    try:
+        from rapidfuzz import fuzz  # type: ignore
+
+        return float(fuzz.WRatio(t, c))
+    except ImportError:
+        import difflib
+
+        return difflib.SequenceMatcher(None, t, c).ratio() * 100.0
+
+
+def _find_uia_element_center(target: str, min_score: float = 80.0) -> tuple[int, int, str] | None:
+    """Search active window (and desktop/taskbar fallback) via Windows UI Automation for a named UI element."""
+    if sys.platform != "win32":
+        return None
+    query = (target or "").strip()
+    if not query:
+        return None
+    try:
+        import comtypes  # type: ignore
+        import comtypes.client  # type: ignore
+
+        comtypes.CoInitialize()
+        try:
+            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia = comtypes.client.CreateObject(
+                "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                interface=uia_mod.IUIAutomation,
+            )
+            true_cond = uia.CreateTrueCondition()
+
+            roots: list[Any] = []
+            fg = _user32.GetForegroundWindow()
+            if fg:
+                length = _user32.GetWindowTextLengthW(fg)
+                fg_title = ""
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    _user32.GetWindowTextW(fg, buf, length + 1)
+                    fg_title = buf.value.strip()
+                if not ("cherry" in fg_title.lower() and "hud" in fg_title.lower()):
+                    try:
+                        roots.append(uia.ElementFromHandle(fg))
+                    except Exception:
+                        pass
+            if not roots:
+                for hwnd, title, _pid in _enumerate_windows():
+                    if not ("cherry" in title.lower() and "hud" in title.lower()):
+                        try:
+                            roots.append(uia.ElementFromHandle(hwnd))
+                            break
+                        except Exception:
+                            continue
+            try:
+                roots.append(uia.GetRootElement())
+            except Exception:
+                pass
+
+            best: tuple[float, int, int, str] | None = None
+            for root_idx, root in enumerate(roots):
+                found = root.FindAll(uia_mod.TreeScope_Subtree, true_cond)
+                count = min(found.Length, 450 if root_idx == 0 else 250)
+                for idx in range(count):
+                    try:
+                        elem = found.GetElement(idx)
+                        name = (elem.CurrentName or "").strip()
+                        if not name:
+                            continue
+                        score = _score_uia_name(query, name)
+                        if score < min_score:
+                            continue
+                        rect = elem.CurrentBoundingRectangle
+                        if rect.right <= rect.left or rect.bottom <= rect.top:
+                            continue
+                        cx = int((rect.left + rect.right) // 2)
+                        cy = int((rect.top + rect.bottom) // 2)
+                        if best is None or score > best[0]:
+                            best = (score, cx, cy, name)
+                            if score >= 99.0:
+                                return (cx, cy, name)
+                    except Exception:
+                        continue
+                if best is not None:
+                    return (best[1], best[2], best[3])
+        finally:
+            comtypes.CoUninitialize()
+    except Exception as exc:
+        logger.debug("UIA lookup failed for %r: %s", target, exc)
+    return None
 
 
 def _enumerate_windows() -> list[tuple[int, str, int]]:
@@ -277,7 +473,10 @@ def _enumerate_windows() -> list[tuple[int, str, int]]:
 TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "name": "open_app",
-        "description": "Open a Windows application by name using fuzzy matching against installed apps.",
+        "description": (
+            "Open a Windows application by name (or common web app like YouTube/Gmail) "
+            "using fuzzy matching against installed apps."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -322,7 +521,10 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "play_youtube",
-        "description": "Search or play a video on YouTube in the browser.",
+        "description": (
+            "Search YouTube and automatically open and play the top matching video directly "
+            "in the browser (or open a provided YouTube URL)."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -404,8 +606,27 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "click_on_screen",
+        "description": (
+            "Find and click (or double_click / right_click) ANY visible UI element, folder, file, icon, button, "
+            "or menu item anywhere on the screen in any application (File Explorer, Chrome, Desktop, Settings, etc.). "
+            "Use 'double_click' to open folders, files, or desktop icons in File Explorer."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "target": {"type": "STRING", "description": "Visible label, folder/file name, or description of what to click."},
+                "click_type": {
+                    "type": "STRING",
+                    "description": "One of: click (default), double_click (for opening files/folders/icons), right_click.",
+                },
+            },
+            "required": ["target"],
+        },
+    },
+    {
         "name": "click_ui_element",
-        "description": "Perform a DPI-aware mouse click at the center of a normalized vision bounding box [ymin, xmin, ymax, xmax].",
+        "description": "Perform a DPI-aware mouse click at normalized coordinates [ymin, xmin, ymax, xmax] or [y, x].",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -413,15 +634,80 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "bbox": {
                     "type": "ARRAY",
                     "items": {"type": "NUMBER"},
-                    "description": "Normalized bounding box [ymin, xmin, ymax, xmax] in 0-1000 or 0-1 scale.",
+                    "description": "Normalized bounding box [ymin, xmin, ymax, xmax] or [y, x] in 0-1000 or 0-1 scale.",
+                },
+                "click_type": {
+                    "type": "STRING",
+                    "description": "One of: click (default), double_click, right_click.",
                 },
             },
             "required": ["description", "bbox"],
         },
     },
     {
+        "name": "scroll_screen",
+        "description": "Scroll the mouse wheel up, down, left, or right in the active window (File Explorer, browser, editor).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "direction": {"type": "STRING", "description": "One of: down, up, left, right."},
+                "amount": {"type": "INTEGER", "description": "Scroll wheel notches (1 to 20, default 3)."},
+            },
+            "required": ["direction"],
+        },
+    },
+    {
+        "name": "press_key_action",
+        "description": (
+            "Press a safe navigation or editing key/shortcut in the active window "
+            "(e.g. 'enter', 'alt+up', 'alt+left', 'ctrl+l', 'f2', 'f5', 'up', 'down', 'escape', 'tab')."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "key": {"type": "STRING", "description": "Key or combo name from safe navigation keys."}
+            },
+            "required": ["key"],
+        },
+    },
+    {
+        "name": "open_folder",
+        "description": "Open File Explorer or a specific folder path / special Windows folder (Downloads, Documents, Desktop, Pictures, Recycle Bin, This PC).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "location": {"type": "STRING", "description": "Folder name (e.g. 'Downloads', 'Recycle Bin', 'This PC') or directory path."}
+            },
+            "required": ["location"],
+        },
+    },
+    {
+        "name": "inspect_screen",
+        "description": "Capture and read what is currently visible on the user's screen to answer a question or inspect active windows/UI.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "question": {
+                    "type": "STRING",
+                    "description": "What to look for or read on the screen (defaults to summarizing what is visible).",
+                }
+            },
+        },
+    },
+    {
+        "name": "toggle_screen_vision",
+        "description": "Enable or disable continuous live screen access / screen vision streaming.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "enabled": {"type": "BOOLEAN", "description": "True to turn screen access on, False to turn it off."}
+            },
+            "required": ["enabled"],
+        },
+    },
+    {
         "name": "minimize_app",
-        "description": "Minimize a visible application window matching the given name.",
+        "description": "Minimize a visible application window matching the given name (or 'current' for the active window).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -431,9 +717,44 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "minimize_all_apps",
-        "description": "Minimize all open application windows except Cherry's HUD.",
+        "name": "minimize_active_window",
+        "description": "Minimize the currently focused foreground window or active browser window/tab.",
         "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "minimize_all_apps",
+        "description": "Minimize all open application windows and tabs (show desktop) except Cherry's HUD.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "maximize_app",
+        "description": "Maximize (or restore and maximize) a visible application window matching the given name (or 'current' for the active window).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "name": {"type": "STRING", "description": "Name or partial title of the window to maximize."}
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "maximize_active_window",
+        "description": "Maximize the currently focused foreground window or active browser window.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "control_browser_tab",
+        "description": "Control browser tabs: open a new tab, switch next/prev tab, reopen closed tab, close current tab, minimize, or maximize the window.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "One of: new_tab, next_tab, prev_tab, reopen_tab, close_tab, minimize, maximize.",
+                }
+            },
+            "required": ["action"],
+        },
     },
     {
         "name": "get_system_stats",
@@ -474,6 +795,16 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             "required": ["allow"],
         },
     },
+    {
+        "name": "shutdown_cherry",
+        "description": (
+            "Shut down and exit ONLY the Cherry assistant application cleanly "
+            "(use when the user says 'shutdown yourself', 'close yourself', 'exit Cherry', "
+            "'quit Cherry', or Tenglish/Telugu equivalents like 'close chesey', 'ఆఫ్ చేయి'). "
+            "Does NOT shut down Windows."
+        ),
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
 ]
 
 
@@ -485,10 +816,18 @@ class ToolDispatcher:
         storage: CherryStorage | None = None,
         indexer: AppIndexer | None = None,
         confirmation_gate: ConfirmationGate | None = None,
+        screen_inspector: Callable[[str], dict[str, Any]] | None = None,
+        vision_toggle_cb: Callable[[bool], None] | None = None,
+        self_shutdown_cb: Callable[[], None] | None = None,
+        screen_locator: Callable[[str], tuple[int, int] | None] | None = None,
     ) -> None:
         self.storage = storage or CherryStorage()
         self.indexer = indexer or AppIndexer(self.storage)
         self.gate = confirmation_gate or ConfirmationGate()
+        self.screen_inspector = screen_inspector
+        self.vision_toggle_cb = vision_toggle_cb
+        self.self_shutdown_cb = self_shutdown_cb
+        self.screen_locator = screen_locator
 
     def execute(
         self,
@@ -554,10 +893,80 @@ class ToolDispatcher:
         exec_result["confirmation_id"] = req.confirmation_id
         return exec_result
 
+    WEB_APP_URLS: dict[str, str] = {
+        "youtube": "https://www.youtube.com",
+        "yt": "https://www.youtube.com",
+        "youtube music": "https://music.youtube.com",
+        "gmail": "https://mail.google.com",
+        "google": "https://www.google.com",
+        "github": "https://github.com",
+        "chatgpt": "https://chatgpt.com",
+        "netflix": "https://www.netflix.com",
+        "whatsapp web": "https://web.whatsapp.com",
+    }
+
+    @staticmethod
+    def _resolve_special_folder(location: str) -> str | None:
+        low = (location or "").strip().lower()
+        if not low:
+            return None
+        home = Path.home()
+        desktop = home / "OneDrive" / "Desktop"
+        if not desktop.exists():
+            desktop = home / "Desktop"
+        folder_map = {
+            "recycle bin": "shell:RecycleBinFolder",
+            "trash": "shell:RecycleBinFolder",
+            "this pc": "shell:MyComputerFolder",
+            "my computer": "shell:MyComputerFolder",
+            "file explorer": "explorer.exe",
+            "file manager": "explorer.exe",
+            "files": "explorer.exe",
+            "downloads": str(home / "Downloads"),
+            "documents": str(home / "Documents"),
+            "desktop": str(desktop),
+            "pictures": str(home / "Pictures"),
+            "music": str(home / "Music"),
+            "videos": str(home / "Videos"),
+        }
+        return folder_map.get(low)
+
+    def _tool_open_folder(self, location: str) -> dict[str, Any]:
+        raw = (location or "").strip()
+        if not raw:
+            return {"status": "error", "message": "Please specify a folder name or path."}
+        target = self._resolve_special_folder(raw) or raw
+        if sys.platform != "win32":
+            return {"status": "error", "message": "open_folder requires Windows."}
+        try:
+            if target.lower().startswith("shell:"):
+                subprocess.Popen(
+                    ["explorer.exe", target],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            elif target.lower() == "explorer.exe":
+                subprocess.Popen(["explorer.exe"])
+            else:
+                path_obj = Path(target).expanduser()
+                if not path_obj.exists():
+                    return {"status": "error", "message": f"Folder does not exist: {target}"}
+                os.startfile(str(path_obj))
+            return {"status": "ok", "message": f"Opened '{raw}' in File Explorer.", "target": target}
+        except OSError as exc:
+            return {"status": "error", "message": f"Failed to open '{raw}': {exc}"}
+
     def _tool_open_app(self, name: str) -> dict[str, Any]:
         query = (name or "").strip()
         if not query:
             return {"status": "error", "message": "Please provide an application name."}
+
+        special_folder = self._resolve_special_folder(query)
+        if special_folder is not None:
+            return self._tool_open_folder(query)
+
+        web_url = self.WEB_APP_URLS.get(query.lower())
+        if web_url:
+            return self._tool_open_url(web_url)
 
         match = self.indexer.match_app(query)
         if not match:
@@ -670,15 +1079,47 @@ class ToolDispatcher:
         except Exception as exc:
             return {"status": "error", "message": f"Failed to open URL '{raw}': {exc}"}
 
+    def _resolve_youtube_video_url(self, query: str) -> tuple[str, bool]:
+        """Resolve a YouTube search query to the top matching watch URL for direct playback."""
+        search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+        req = urllib.request.Request(
+            search_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            match = re.search(r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"', html)
+            if not match:
+                match = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', html)
+            if match:
+                video_id = match.group(1)
+                return (f"https://www.youtube.com/watch?v={video_id}&autoplay=1", True)
+        except Exception as exc:
+            logger.debug("YouTube top-video resolution fell back to search results: %s", exc)
+        return (search_url, False)
+
     def _tool_play_youtube(self, query: str) -> dict[str, Any]:
         q = (query or "").strip()
         if not q:
             return {"status": "error", "message": "Please provide a YouTube query or URL."}
         if q.startswith(("http://", "https://")) and ("youtube.com" in q or "youtu.be" in q):
-            url = q
-        else:
-            url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(q)}"
-        return self._tool_open_url(url)
+            res = self._tool_open_url(q)
+            if res.get("status") == "ok":
+                res["message"] = f"Playing YouTube URL {q}."
+            return res
+
+        url, is_direct = self._resolve_youtube_video_url(q)
+        res = self._tool_open_url(url)
+        if res.get("status") == "ok" and is_direct:
+            res["message"] = f"Playing '{q}' on YouTube ({url})."
+        return res
 
     def _tool_play_spotify(self, query: str) -> dict[str, Any]:
         q = (query or "").strip()
@@ -812,11 +1253,53 @@ class ToolDispatcher:
         _press_key(VK_RETURN)
         return {"status": "ok", "message": f"Activated webpage text '{target}'."}
 
-    def _tool_click_ui_element(self, description: str, bbox: list[float]) -> dict[str, Any]:
+    def _tool_click_on_screen(self, target: str, click_type: str = "click") -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"status": "error", "message": "click_on_screen requires Windows."}
+        label = (target or "").strip()
+        if not label:
+            return {"status": "error", "message": "Please specify what to click on screen."}
+
+        # Stage 1: Windows UI Automation (exact bounding box for File Explorer, Settings, Taskbar, Dialogs)
+        uia_hit = _find_uia_element_center(label)
+        if uia_hit is not None:
+            px, py, matched_name = uia_hit
+            _click_at_pixel(px, py, click_type=click_type)
+            return {
+                "status": "ok",
+                "message": f"Performed {click_type} on '{matched_name}' at ({px}, {py}).",
+                "method": "uia",
+                "coordinates": {"x": px, "y": py},
+            }
+
+        # Stage 2: Visual screenshot locator (works across ANY app, website, icon, or canvas)
+        if self.screen_locator is not None:
+            coords = self.screen_locator(label)
+            if coords is not None:
+                px, py = coords
+                _click_at_pixel(px, py, click_type=click_type)
+                return {
+                    "status": "ok",
+                    "message": f"Performed {click_type} on '{label}' at ({px}, {py}).",
+                    "method": "vision",
+                    "coordinates": {"x": px, "y": py},
+                }
+
+        return {
+            "status": "error",
+            "message": f"Could not locate '{label}' on the current screen.",
+        }
+
+    def _tool_click_ui_element(
+        self,
+        description: str,
+        bbox: list[float],
+        click_type: str = "click",
+    ) -> dict[str, Any]:
         if sys.platform != "win32":
             return {"status": "error", "message": "click_ui_element requires Windows."}
         if not isinstance(bbox, (list, tuple)) or len(bbox) not in (2, 4):
-            return {"status": "error", "message": "bbox must be [ymin, xmin, ymax, xmax] or [x, y]."}
+            return {"status": "error", "message": "bbox must be [ymin, xmin, ymax, xmax] or [y, x]."}
 
         enable_dpi_awareness()
         screen_w = _user32.GetSystemMetrics(0)
@@ -832,47 +1315,181 @@ class ToolDispatcher:
             norm_x = max(0.0, min(1.0, ((xmin + xmax) / 2.0) / scale))
             norm_y = max(0.0, min(1.0, ((ymin + ymax) / 2.0) / scale))
         else:
-            norm_x = max(0.0, min(1.0, vals[0] / scale))
-            norm_y = max(0.0, min(1.0, vals[1] / scale))
+            # Support normalized [y, x] point convention
+            norm_y = max(0.0, min(1.0, vals[0] / scale))
+            norm_x = max(0.0, min(1.0, vals[1] / scale))
 
         px = min(screen_w - 1, max(0, int(round(norm_x * screen_w))))
         py = min(screen_h - 1, max(0, int(round(norm_y * screen_h))))
-        _click_at_pixel(px, py)
+        _click_at_pixel(px, py, click_type=click_type)
         return {
             "status": "ok",
-            "message": f"Clicked '{description}' at ({px}, {py}).",
+            "message": f"Performed {click_type} on '{description}' at ({px}, {py}).",
             "coordinates": {"x": px, "y": py},
         }
 
-    def _tool_minimize_app(self, name: str) -> dict[str, Any]:
+    def _tool_scroll_screen(self, direction: str = "down", amount: int = 3) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"status": "error", "message": "scroll_screen requires Windows."}
+        dir_low = (direction or "down").strip().lower()
+        if dir_low not in {"up", "down", "left", "right"}:
+            return {"status": "error", "message": "direction must be one of: up, down, left, right."}
+        _scroll_at_screen(dir_low, amount)
+        return {"status": "ok", "message": f"Scrolled {dir_low} ({max(1, min(20, int(amount)))} steps)."}
+
+    def _tool_press_key_action(self, key: str) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"status": "error", "message": "press_key_action requires Windows."}
+        normalized = (key or "").strip().lower().replace(" ", "")
+        combo = SAFE_KEY_ACTIONS.get(normalized)
+        if combo is None:
+            return {
+                "status": "error",
+                "message": f"Key action '{key}' is not in the safe navigation key allowlist.",
+            }
+        if len(combo) == 1:
+            _press_key(combo[0])
+        else:
+            _press_combo(*combo)
+        return {"status": "ok", "message": f"Pressed '{normalized}'."}
+
+    def _tool_inspect_screen(self, question: str = "Describe what is currently on the screen.") -> dict[str, Any]:
+        if self.screen_inspector is not None:
+            return self.screen_inspector(question)
+        try:
+            import mss  # type: ignore
+        except ImportError as exc:
+            return {"status": "error", "message": f"Screen capture requires mss: {exc}"}
+
+        enable_dpi_awareness()
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        with mss_cls() as sct:
+            monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            shot = sct.grab(monitor)
+        return {
+            "status": "ok",
+            "message": f"Captured screen ({shot.width}x{shot.height}).",
+            "width": shot.width,
+            "height": shot.height,
+        }
+
+    def _tool_toggle_screen_vision(self, enabled: bool) -> dict[str, Any]:
+        state = bool(enabled)
+        if self.vision_toggle_cb is not None:
+            self.vision_toggle_cb(state)
+        return {
+            "status": "ok",
+            "message": f"Screen vision turned {'ON' if state else 'OFF'}.",
+            "enabled": state,
+        }
+
+    @staticmethod
+    def _is_ignored_window_title(title: str) -> bool:
+        low = title.lower()
+        return ("cherry" in low and "hud" in low) or low in {
+            "program manager",
+            "windows input experience",
+        }
+
+    def _set_active_window_state(self, sw_cmd: int, past_verb: str) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"status": "error", "message": f"{past_verb.lower()} active window requires Windows."}
+
+        target_hwnd = _user32.GetForegroundWindow()
+        target_title = ""
+        if target_hwnd:
+            length = _user32.GetWindowTextLengthW(target_hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                _user32.GetWindowTextW(target_hwnd, buf, length + 1)
+                target_title = buf.value.strip()
+
+        # If Cherry's HUD was focused, fall back to the top-most non-HUD window in Z-order
+        if not target_hwnd or self._is_ignored_window_title(target_title):
+            target_hwnd = 0
+            for hwnd, title, _pid in _enumerate_windows():
+                if not self._is_ignored_window_title(title):
+                    target_hwnd = hwnd
+                    target_title = title
+                    break
+
+        if not target_hwnd:
+            return {"status": "error", "message": "No active application window found."}
+
+        _user32.ShowWindow(target_hwnd, sw_cmd)
+        label = f"'{target_title}'" if target_title else "active window"
+        return {"status": "ok", "message": f"{past_verb} {label}."}
+
+    def _set_matching_windows_state(self, name: str, sw_cmd: int, past_verb: str) -> dict[str, Any]:
         query = (name or "").strip().lower()
         if not query:
-            return {"status": "error", "message": "Please specify which app to minimize."}
+            return {"status": "error", "message": "Please specify a window or app name."}
+        if query in {"this", "current", "active", "tab", "window", "this tab", "this window", "current tab", "current window"}:
+            return self._set_active_window_state(sw_cmd, past_verb)
         if sys.platform != "win32":
-            return {"status": "error", "message": "minimize_app requires Windows."}
+            return {"status": "error", "message": f"{past_verb.lower()} window requires Windows."}
 
-        minimized = 0
+        updated = 0
         for hwnd, title, _pid in _enumerate_windows():
+            if self._is_ignored_window_title(title):
+                continue
             if query in title.lower():
-                _user32.ShowWindow(hwnd, SW_MINIMIZE)
-                minimized += 1
-        if minimized == 0:
+                _user32.ShowWindow(hwnd, sw_cmd)
+                updated += 1
+        if updated == 0:
             return {"status": "error", "message": f"No visible window matched '{name}'."}
-        return {"status": "ok", "message": f"Minimized {minimized} window(s) matching '{name}'."}
+        return {"status": "ok", "message": f"{past_verb} {updated} window(s) matching '{name}'."}
+
+    def _tool_minimize_active_window(self) -> dict[str, Any]:
+        return self._set_active_window_state(SW_MINIMIZE, "Minimized")
+
+    def _tool_maximize_active_window(self) -> dict[str, Any]:
+        return self._set_active_window_state(SW_MAXIMIZE, "Maximized")
+
+    def _tool_minimize_app(self, name: str) -> dict[str, Any]:
+        return self._set_matching_windows_state(name, SW_MINIMIZE, "Minimized")
+
+    def _tool_maximize_app(self, name: str) -> dict[str, Any]:
+        return self._set_matching_windows_state(name, SW_MAXIMIZE, "Maximized")
 
     def _tool_minimize_all_apps(self) -> dict[str, Any]:
         if sys.platform != "win32":
             return {"status": "error", "message": "minimize_all_apps requires Windows."}
         minimized = 0
         for hwnd, title, _pid in _enumerate_windows():
-            low = title.lower()
-            if "cherry" in low and "hud" in low:
-                continue
-            if low in {"program manager", "windows input experience"}:
+            if self._is_ignored_window_title(title):
                 continue
             _user32.ShowWindow(hwnd, SW_MINIMIZE)
             minimized += 1
         return {"status": "ok", "message": f"Minimized {minimized} window(s)."}
+
+    def _tool_control_browser_tab(self, action: str) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        if act in {"minimize", "minimize_window", "minimize_tab"}:
+            return self._tool_minimize_active_window()
+        if act in {"maximize", "maximize_window", "maximize_tab"}:
+            return self._tool_maximize_active_window()
+        if sys.platform != "win32":
+            return {"status": "error", "message": "control_browser_tab requires Windows."}
+        if act in {"new", "new_tab", "open_tab"}:
+            _press_combo(VK_CONTROL, VK_T)
+            return {"status": "ok", "message": "Opened a new browser tab."}
+        if act in {"close", "close_tab"}:
+            _press_combo(VK_CONTROL, VK_W)
+            return {"status": "ok", "message": "Closed the current browser tab."}
+        if act in {"next", "next_tab"}:
+            _press_combo(VK_CONTROL, VK_TAB)
+            return {"status": "ok", "message": "Switched to the next browser tab."}
+        if act in {"prev", "previous", "prev_tab", "previous_tab"}:
+            _press_combo(VK_CONTROL, VK_SHIFT, VK_TAB)
+            return {"status": "ok", "message": "Switched to the previous browser tab."}
+        if act in {"reopen", "reopen_tab", "undo_close"}:
+            _press_combo(VK_CONTROL, VK_SHIFT, VK_T)
+            return {"status": "ok", "message": "Reopened the last closed browser tab."}
+        return {
+            "status": "error",
+            "message": f"Unsupported tab action '{action}'. Use new_tab, next_tab, prev_tab, reopen_tab, close_tab, minimize, or maximize.",
+        }
 
     def _tool_get_system_stats(self) -> dict[str, Any]:
         try:
@@ -924,3 +1541,8 @@ class ToolDispatcher:
             "status": "ok",
             "message": f"Learned that '{spoken_name}' opens '{actual_path}'.",
         }
+
+    def _tool_shutdown_cherry(self) -> dict[str, Any]:
+        if self.self_shutdown_cb is not None:
+            self.self_shutdown_cb()
+        return {"status": "ok", "message": "Shutting down Cherry. Goodbye!"}
